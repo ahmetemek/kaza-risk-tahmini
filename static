@@ -1,0 +1,399 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Akıllı Şehir Ulaşımı | Kaza Risk Tahmini</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+</head>
+<body class="bg-slate-950 text-slate-100 font-sans min-h-screen">
+
+    <!-- Üst Menü -->
+    <nav class="border-b border-slate-800 bg-slate-900/90 backdrop-blur sticky top-0 z-50">
+        <div class="max-w-7xl mx-auto px-6 py-4 flex flex-wrap justify-between items-center gap-4">
+            <div class="flex items-center gap-3">
+                <span class="text-3xl">🚦</span>
+                <div>
+                    <h1 class="font-bold text-lg text-white">Akıllı Şehir Ulaşımı</h1>
+                    <p class="text-xs text-slate-400">Kaza Öncesi Risk Tahmini & Tarihsel Trafik Analitiği</p>
+                </div>
+            </div>
+            <div class="flex gap-2">
+                <button onclick="sekmeAc('panel')" id="btn-panel" class="px-4 py-2 rounded-lg bg-blue-600 text-sm font-semibold transition">📊 Veri Analizi & Harita</button>
+                <button onclick="sekmeAc('simulasyon')" id="btn-simulasyon" class="px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-sm font-semibold transition">🔮 Canlı Risk Simülatörü</button>
+            </div>
+        </div>
+    </nav>
+
+    <main class="max-w-7xl mx-auto px-6 py-8">
+
+        <!-- SEKME 1: VERİ ANALİZİ & HARİTA -->
+        <section id="sekme-panel" class="space-y-6">
+            <!-- KPI Kartları -->
+            <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+                <div class="bg-slate-900 border border-slate-800 p-5 rounded-xl">
+                    <p class="text-slate-400 text-sm">Toplam İncelenen Kaza Kaydı</p>
+                    <p id="kart-toplam" class="text-3xl font-bold text-blue-400 mt-1">Yükleniyor...</p>
+                </div>
+                <div class="bg-slate-900 border border-slate-800 p-5 rounded-xl">
+                    <p class="text-slate-400 text-sm">Etkilenen Şehir Sayısı</p>
+                    <p id="kart-sehir" class="text-3xl font-bold text-emerald-400 mt-1">...</p>
+                </div>
+                <div class="bg-slate-900 border border-slate-800 p-5 rounded-xl">
+                    <p class="text-slate-400 text-sm">Ortalama Kaza Şiddeti</p>
+                    <p id="kart-siddet" class="text-3xl font-bold text-amber-400 mt-1">...</p>
+                </div>
+            </div>
+
+            <!-- İnteraktif Yoğunluk Haritası -->
+            <div class="bg-slate-900 border border-slate-800 p-5 rounded-xl">
+                <div class="flex justify-between items-center mb-3">
+                    <h2 class="text-lg font-semibold">🗺️ ABD Şehir Bazlı Kaza Yoğunluk Haritası</h2>
+                    <span class="text-xs text-slate-400">Baloncuklara tıklayarak şehir detayını görebilirsiniz</span>
+                </div>
+                <div id="harita-analiz" class="h-[420px] w-full rounded-lg z-10"></div>
+            </div>
+
+            <!-- Grafikler -->
+            <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                <div class="bg-slate-900 border border-slate-800 p-5 rounded-xl">
+                    <h3 class="text-base font-semibold mb-3">📈 Yıllara Göre Kaza Dağılımı</h3>
+                    <canvas id="grafik-yil" height="180"></canvas>
+                </div>
+                <div class="bg-slate-900 border border-slate-800 p-5 rounded-xl">
+                    <h3 class="text-base font-semibold mb-3">⏰ Günün Saatlerine Göre Kaza Yoğunluğu</h3>
+                    <canvas id="grafik-saat" height="180"></canvas>
+                </div>
+                <div class="bg-slate-900 border border-slate-800 p-5 rounded-xl">
+                    <h3 class="text-base font-semibold mb-3">🏆 En Fazla Kaza Görülen İlk 10 Şehir</h3>
+                    <canvas id="grafik-sehir" height="200"></canvas>
+                </div>
+                <div class="bg-slate-900 border border-slate-800 p-5 rounded-xl">
+                    <h3 class="text-base font-semibold mb-3">🌦️ Hava Koşullarına Göre Kaza Sayısı</h3>
+                    <canvas id="grafik-hava" height="200"></canvas>
+                </div>
+            </div>
+        </section>
+
+        <!-- SEKME 2: CANLI RİSK SİMÜLATÖRÜ -->
+        <section id="sekme-simulasyon" class="hidden space-y-6">
+            <div class="flex flex-wrap justify-between items-center bg-slate-900 border border-slate-800 p-4 rounded-xl gap-4">
+                <div>
+                    <h2 class="font-semibold text-base">🔮 LightGBM + SHAP Gerçek Zamanlı Risk Tahmini</h2>
+                    <p class="text-xs text-slate-400">Haritadan konum seçin veya parametreleri değiştirip canlı SHAP etkilerini inceleyin.</p>
+                </div>
+                <button onclick="rastgeleSenaryo()" class="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-sm font-semibold transition">
+                    🎲 Rastgele Gerçekçi Senaryo Üret
+                </button>
+            </div>
+
+            <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
+                <!-- Sol Kolon: Konum, Zaman ve Harita -->
+                <div class="bg-slate-900 border border-slate-800 p-5 rounded-xl space-y-3">
+                    <h3 class="font-semibold text-blue-400">📍 Konum ve Zaman</h3>
+                    <div class="grid grid-cols-2 gap-2">
+                        <div>
+                            <label class="text-xs text-slate-400">Enlem (Lat)</label>
+                            <input type="number" id="in-enlem" value="34.0522" step="0.0001" class="w-full mt-1 bg-slate-800 border border-slate-700 rounded px-2.5 py-1.5 text-sm">
+                        </div>
+                        <div>
+                            <label class="text-xs text-slate-400">Boylam (Lon)</label>
+                            <input type="number" id="in-boylam" value="-118.2437" step="0.0001" class="w-full mt-1 bg-slate-800 border border-slate-700 rounded px-2.5 py-1.5 text-sm">
+                        </div>
+                    </div>
+                    <div class="grid grid-cols-3 gap-2">
+                        <div>
+                            <label class="text-xs text-slate-400">Ay (1-12)</label>
+                            <input type="number" id="in-ay" value="10" min="1" max="12" class="w-full mt-1 bg-slate-800 border border-slate-700 rounded px-2.5 py-1.5 text-sm">
+                        </div>
+                        <div>
+                            <label class="text-xs text-slate-400">Saat (0-23)</label>
+                            <input type="number" id="in-saat" value="17" min="0" max="23" class="w-full mt-1 bg-slate-800 border border-slate-700 rounded px-2.5 py-1.5 text-sm">
+                        </div>
+                        <div>
+                            <label class="text-xs text-slate-400">Gün</label>
+                            <select id="in-gun" class="w-full mt-1 bg-slate-800 border border-slate-700 rounded px-2 py-1.5 text-sm">
+                                <option value="0">Pzt</option>
+                                <option value="1">Sal</option>
+                                <option value="2">Çar</option>
+                                <option value="3">Per</option>
+                                <option value="4" selected>Cum</option>
+                                <option value="5">Cmt</option>
+                                <option value="6">Paz</option>
+                            </select>
+                        </div>
+                    </div>
+                    <p class="text-xs text-slate-400 pt-1">🗺️ Haritaya tıklayarak koordinat seçin:</p>
+                    <div id="harita-secim" class="h-[210px] w-full rounded-lg z-10"></div>
+                </div>
+
+                <!-- Orta Kolon: Hava ve Yol Altyapısı -->
+                <div class="bg-slate-900 border border-slate-800 p-5 rounded-xl space-y-3">
+                    <h3 class="font-semibold text-amber-400">🌦️ Hava & Yol Altyapısı</h3>
+                    <div class="grid grid-cols-2 gap-2">
+                        <div>
+                            <label class="text-xs text-slate-400">Sıcaklık (°F)</label>
+                            <input type="number" id="in-sicaklik" value="68" step="0.5" class="w-full mt-1 bg-slate-800 border border-slate-700 rounded px-2.5 py-1.5 text-sm">
+                        </div>
+                        <div>
+                            <label class="text-xs text-slate-400">Nem (%)</label>
+                            <input type="number" id="in-nem" value="55" min="0" max="100" class="w-full mt-1 bg-slate-800 border border-slate-700 rounded px-2.5 py-1.5 text-sm">
+                        </div>
+                        <div>
+                            <label class="text-xs text-slate-400">Basınç (inHg)</label>
+                            <input type="number" id="in-basinc" value="29.95" step="0.01" class="w-full mt-1 bg-slate-800 border border-slate-700 rounded px-2.5 py-1.5 text-sm">
+                        </div>
+                        <div>
+                            <label class="text-xs text-slate-400">Rüzgar (mph)</label>
+                            <input type="number" id="in-ruzgar" value="8" step="0.5" class="w-full mt-1 bg-slate-800 border border-slate-700 rounded px-2.5 py-1.5 text-sm">
+                        </div>
+                    </div>
+
+                    <div class="space-y-2 pt-2 border-t border-slate-800">
+                        <label class="flex items-center justify-between text-sm">
+                            <span>Kavşak (Junction)</span>
+                            <input type="checkbox" id="in-kavsak" checked class="w-4 h-4 accent-blue-600">
+                        </label>
+                        <label class="flex items-center justify-between text-sm">
+                            <span>Trafik Işığı (Traffic Signal)</span>
+                            <input type="checkbox" id="in-isik" class="w-4 h-4 accent-blue-600">
+                        </label>
+                        <label class="flex items-center justify-between text-sm">
+                            <span>Yaya Geçidi (Crossing)</span>
+                            <input type="checkbox" id="in-yaya" class="w-4 h-4 accent-blue-600">
+                        </label>
+                    </div>
+
+                    <div>
+                        <label class="text-xs text-slate-400">Altyapı Yoğunluğu (0-10 POI)</label>
+                        <input type="number" id="in-altyapi" value="1" min="0" max="10" class="w-full mt-1 bg-slate-800 border border-slate-700 rounded px-2.5 py-1.5 text-sm">
+                    </div>
+
+                    <div>
+                        <label class="text-xs text-slate-400">Karar Eşiği (Threshold)</label>
+                        <input type="number" id="in-esik" value="0.6052" step="0.01" min="0.1" max="0.9" class="w-full mt-1 bg-slate-800 border border-slate-700 rounded px-2.5 py-1.5 text-sm">
+                    </div>
+
+                    <button onclick="tahminEt()" class="w-full py-2.5 rounded-lg bg-blue-600 hover:bg-blue-500 font-semibold text-sm transition mt-2">
+                        🚀 Kaza Riskini Hesapla
+                    </button>
+                </div>
+
+                <!-- Sağ Kolon: Sonuç & SHAP -->
+                <div class="bg-slate-900 border border-slate-800 p-5 rounded-xl flex flex-col justify-between">
+                    <div class="text-center py-4 border-b border-slate-800">
+                        <p class="text-xs uppercase tracking-wider text-slate-400">Hesaplanan Risk Olasılığı</p>
+                        <div id="sonuc-oran" class="text-5xl font-extrabold text-blue-400 my-3">%--</div>
+                        <span id="sonuc-durum" class="inline-block px-3 py-1 rounded-full bg-slate-800 text-xs font-medium text-slate-300">
+                            Hesaplanıyor...
+                        </span>
+                    </div>
+
+                    <div class="pt-4 flex-1">
+                        <h4 class="text-xs font-semibold uppercase tracking-wider text-slate-400 mb-3">🧠 Canlı SHAP Özellik Katkıları</h4>
+                        <div id="shap-listesi" class="space-y-2 text-xs"></div>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+    </main>
+
+    <script>
+        const OZELLIK_ADLARI = {
+            Boylam: "Boylam (Konum)",
+            Enlem: "Enlem (Konum)",
+            Basinc: "Atmosfer Basıncı",
+            Trafik_Isigi: "Trafik Işığı",
+            Ruzgar_Hizi: "Rüzgar Hızı",
+            Altyapi_Yogunlugu: "Altyapı Yoğunluğu",
+            Yaya_Gecidi: "Yaya Geçidi",
+            Kavsak: "Kavşak Geometrisi",
+            Saat: "Günün Saati",
+            Sicaklik: "Sıcaklık",
+            Nem_Orani: "Nem Oranı",
+            Haftanin_Gunu: "Haftanın Günü",
+            Ay: "Yılın Ayı",
+            Hafta_Sonu: "Hafta Sonu"
+        };
+
+        let secimHaritasi, secimMarker;
+
+        function sekmeAc(ad) {
+            document.getElementById('sekme-panel').classList.toggle('hidden', ad !== 'panel');
+            document.getElementById('sekme-simulasyon').classList.toggle('hidden', ad !== 'simulasyon');
+            document.getElementById('btn-panel').className = ad === 'panel'
+                ? 'px-4 py-2 rounded-lg bg-blue-600 text-sm font-semibold transition'
+                : 'px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-sm font-semibold transition';
+            document.getElementById('btn-simulasyon').className = ad === 'simulasyon'
+                ? 'px-4 py-2 rounded-lg bg-blue-600 text-sm font-semibold transition'
+                : 'px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-sm font-semibold transition';
+
+            if (ad === 'simulasyon' && secimHaritasi) {
+                setTimeout(() => secimHaritasi.invalidateSize(), 150);
+            }
+        }
+
+        async function verileriYukle() {
+            const veri = await fetch('/api/ozet').then(r => r.json());
+            document.getElementById('kart-toplam').innerText = veri.toplam_kaza.toLocaleString('tr-TR');
+            document.getElementById('kart-sehir').innerText = veri.sehir_sayisi.toLocaleString('tr-TR');
+            document.getElementById('kart-siddet').innerText = veri.ort_siddet + ' / 4.00';
+
+            // Analiz Haritası
+            const map = L.map('harita-analiz').setView([38.5, -96.0], 4);
+            L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png').addTo(map);
+            veri.harita_noktalari.forEach(n => {
+                const yaricap = Math.min(18, Math.max(4, Math.sqrt(n.Toplam_Kaza) / 15));
+                const renk = n.Ort_Siddet > 2.4 ? '#ef4444' : (n.Ort_Siddet > 2.15 ? '#f59e0b' : '#3b82f6');
+                L.circleMarker([n.Enlem, n.Boylam], { radius: yaricap, color: renk, fillOpacity: 0.65, weight: 1 })
+                    .bindPopup(`<b>${n.Sehir_Eyalet}</b><br>Toplam Kaza: ${n.Toplam_Kaza.toLocaleString('tr-TR')}<br>Ort. Şiddet: ${n.Ort_Siddet}`)
+                    .addTo(map);
+            });
+
+            // Grafikler
+            const ortakAyar = { responsive: true, plugins: { legend: { display: false } }, scales: { x: { ticks: { color: '#94a3b8' } }, y: { ticks: { color: '#94a3b8' } } } };
+
+            new Chart(document.getElementById('grafik-yil'), {
+                type: 'bar',
+                data: {
+                    labels: veri.yillik_trend.map(x => x.Yil),
+                    datasets: [{ data: veri.yillik_trend.map(x => x.Kaza_Sayisi), backgroundColor: '#3b82f6', borderRadius: 6 }]
+                },
+                options: ortakAyar
+            });
+
+            new Chart(document.getElementById('grafik-saat'), {
+                type: 'line',
+                data: {
+                    labels: veri.saatlik_trend.map(x => x.Saat + ':00'),
+                    datasets: [{ data: veri.saatlik_trend.map(x => x.Kaza_Sayisi), borderColor: '#f59e0b', backgroundColor: 'rgba(245,158,11,0.15)', fill: true, tension: 0.35 }]
+                },
+                options: ortakAyar
+            });
+
+            new Chart(document.getElementById('grafik-sehir'), {
+                type: 'bar',
+                data: {
+                    labels: veri.top_sehirler.map(x => x.Sehir_Eyalet),
+                    datasets: [{ data: veri.top_sehirler.map(x => x.Toplam_Kaza), backgroundColor: '#10b981', borderRadius: 6 }]
+                },
+                options: { ...ortakAyar, indexAxis: 'y' }
+            });
+
+            new Chart(document.getElementById('grafik-hava'), {
+                type: 'bar',
+                data: {
+                    labels: veri.hava_dagilimi.map(x => x.Weather_Condition),
+                    datasets: [{ data: veri.hava_dagilimi.map(x => x.Kaza_Sayisi), backgroundColor: '#8b5cf6', borderRadius: 6 }]
+                },
+                options: ortakAyar
+            });
+
+            // Simülatör Haritası
+            secimHaritasi = L.map('harita-secim').setView([34.0522, -118.2437], 4);
+            L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png').addTo(secimHaritasi);
+            secimMarker = L.marker([34.0522, -118.2437]).addTo(secimHaritasi);
+
+            secimHaritasi.on('click', (e) => {
+                const lat = Number(e.latlng.lat.toFixed(4));
+                const lng = Number(e.latlng.lng.toFixed(4));
+                document.getElementById('in-enlem').value = lat;
+                document.getElementById('in-boylam').value = lng;
+                secimMarker.setLatLng([lat, lng]);
+                tahminEt();
+            });
+
+            tahminEt();
+        }
+
+        function rastgeleSenaryo() {
+            const sehirler = [
+                { lat: 34.0522, lon: -118.2437 }, { lat: 40.7128, lon: -74.0060 },
+                { lat: 25.7617, lon: -80.1918 }, { lat: 41.8781, lon: -87.6298 },
+                { lat: 29.7604, lon: -95.3698 }, { lat: 47.6062, lon: -122.3321 }
+            ];
+            const s = sehirler[Math.floor(Math.random() * sehirler.length)];
+            const lat = Number((s.lat + (Math.random() - 0.5) * 0.3).toFixed(4));
+            const lon = Number((s.lon + (Math.random() - 0.5) * 0.3).toFixed(4));
+
+            document.getElementById('in-enlem').value = lat;
+            document.getElementById('in-boylam').value = lon;
+            document.getElementById('in-ay').value = Math.floor(Math.random() * 12) + 1;
+            document.getElementById('in-saat').value = Math.floor(Math.random() * 24);
+            document.getElementById('in-gun').value = Math.floor(Math.random() * 7);
+            document.getElementById('in-sicaklik').value = (Math.random() * 75 + 25).toFixed(1);
+            document.getElementById('in-nem').value = Math.floor(Math.random() * 70 + 25);
+            document.getElementById('in-basinc').value = (Math.random() * 1 + 29.45).toFixed(2);
+            document.getElementById('in-ruzgar').value = (Math.random() * 22).toFixed(1);
+            document.getElementById('in-kavsak').checked = Math.random() < 0.35;
+            document.getElementById('in-isik').checked = Math.random() < 0.3;
+            document.getElementById('in-yaya').checked = Math.random() < 0.2;
+            document.getElementById('in-altyapi').value = Math.floor(Math.random() * 6);
+
+            if (secimMarker) secimMarker.setLatLng([lat, lon]);
+            tahminEt();
+        }
+
+        async function tahminEt() {
+            const gun = Number(document.getElementById('in-gun').value);
+            const payload = {
+                Boylam: Number(document.getElementById('in-boylam').value),
+                Enlem: Number(document.getElementById('in-enlem').value),
+                Basinc: Number(document.getElementById('in-basinc').value),
+                Trafik_Isigi: document.getElementById('in-isik').checked ? 1 : 0,
+                Ruzgar_Hizi: Number(document.getElementById('in-ruzgar').value),
+                Altyapi_Yogunlugu: Number(document.getElementById('in-altyapi').value),
+                Yaya_Gecidi: document.getElementById('in-yaya').checked ? 1 : 0,
+                Kavsak: document.getElementById('in-kavsak').checked ? 1 : 0,
+                Saat: Number(document.getElementById('in-saat').value),
+                Sicaklik: Number(document.getElementById('in-sicaklik').value),
+                Nem_Orani: Number(document.getElementById('in-nem').value),
+                Haftanin_Gunu: gun,
+                Ay: Number(document.getElementById('in-ay').value),
+                Hafta_Sonu: gun >= 5 ? 1 : 0,
+                threshold: Number(document.getElementById('in-esik').value)
+            };
+
+            const res = await fetch('/api/tahmin', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            }).then(r => r.json());
+
+            const oranEl = document.getElementById('sonuc-oran');
+            const durumEl = document.getElementById('sonuc-durum');
+            oranEl.innerText = '%' + res.risk_orani.toFixed(2);
+
+            if (res.yuksek_risk) {
+                oranEl.className = 'text-5xl font-extrabold text-red-500 my-3';
+                durumEl.className = 'inline-block px-3 py-1 rounded-full bg-red-950 border border-red-800 text-xs font-semibold text-red-300';
+                durumEl.innerText = `⚠️ YÜKSEK RİSK (Eşik: %${res.esik})`;
+            } else {
+                oranEl.className = 'text-5xl font-extrabold text-emerald-400 my-3';
+                durumEl.className = 'inline-block px-3 py-1 rounded-full bg-emerald-950 border border-emerald-800 text-xs font-semibold text-emerald-300';
+                durumEl.innerText = `✅ DÜŞÜK / NORMAL RİSK (Eşik: %${res.esik})`;
+            }
+
+            const liste = document.getElementById('shap-listesi');
+            liste.innerHTML = res.shap_katkilari.map(k => {
+                const artiriyor = k.etki > 0;
+                const ad = OZELLIK_ADLARI[k.ozellik] || k.ozellik;
+                return `
+                    <div class="flex justify-between items-center bg-slate-800/70 px-3 py-2 rounded-lg">
+                        <span><b>${ad}</b> <span class="text-slate-400">(${k.deger})</span></span>
+                        <span class="${artiriyor ? 'text-red-400' : 'text-emerald-400'} font-semibold">
+                            ${artiriyor ? '🔺 +' : '🔽 '}${k.etki}
+                        </span>
+                    </div>
+                `;
+            }).join('');
+        }
+
+        verileriYukle();
+    </script>
+</body>
+</html>
