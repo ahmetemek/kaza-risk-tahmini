@@ -302,6 +302,7 @@ HTML_PAGE = """<!DOCTYPE html>
     body { background-color: #070b14; color: #e2e8f0; font-family: 'Inter', system-ui, sans-serif; }
     .card { background-color: #0f1623; border: 1px solid #1e293b; border-radius: 0.85rem; }
     .leaflet-container { background: #090d16 !important; border-radius: 0.65rem; z-index: 1; }
+    .leaflet-tile-pane { filter: invert(100%) hue-rotate(180deg) brightness(92%) contrast(90%); }
     input[type="range"] { accent-color: #3b82f6; }
   </style>
 </head>
@@ -701,8 +702,9 @@ HTML_PAGE = """<!DOCTYPE html>
 
     function initSimMap() {
       simMap = L.map('sim-map').setView([34.0522, -118.2437], 5);
-      L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', {
-        attribution: '&copy; OpenStreetMap & CARTO'
+      L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+        maxZoom: 19,
+        attribution: '&copy; OpenStreetMap contributors'
       }).addTo(simMap);
 
       simMarker = L.marker([34.0522, -118.2437]).addTo(simMap);
@@ -879,8 +881,9 @@ HTML_PAGE = """<!DOCTYPE html>
     // --- TAB 2: ANALYTICS ---
     function initAnalyticsMap() {
       analyticsMap = L.map('analytics-map').setView([38.5, -96.0], 4);
-      L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', {
-        attribution: '&copy; OpenStreetMap & CARTO'
+      L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+        maxZoom: 19,
+        attribution: '&copy; OpenStreetMap contributors'
       }).addTo(analyticsMap);
       analyticsLayer = L.layerGroup().addTo(analyticsMap);
     }
