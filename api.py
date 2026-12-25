@@ -112,20 +112,19 @@ def compute_shap_contributions(input_df: pd.DataFrame) -> List[dict]:
 def normalize_weather_group(cond: str) -> str:
     c = str(cond).lower()
     if any(k in c for k in ["snow", "sleet", "ice", "freezing", "wintry"]):
-        return "Kar / Buzlanma"
+        return "snow"
     if any(k in c for k in ["thunder", "t-storm", "storm", "hail"]):
-        return "Fırtına / Gök Gürültülü"
+        return "storm"
     if any(k in c for k in ["rain", "drizzle", "shower"]):
-        return "Yağmurlu"
+        return "rain"
     if any(k in c for k in ["fog", "mist", "haze", "smoke", "dust"]):
-        return "Sisli / Düşük Görüş"
+        return "fog"
     if any(k in c for k in ["cloud", "overcast"]):
-        return "Bulutlu / Kapalı"
-    return "Açık / Güneşli"
+        return "cloudy"
+    return "clear"
 
 
 def build_research_payload() -> dict:
-    # 1. Hava Durumu Analizi (Hacim + Ağırlıklı Şiddet)
     weather_summary = []
     if not df_vis.empty:
         tmp_v = df_vis.copy()
@@ -140,8 +139,6 @@ def build_research_payload() -> dict:
             tmp_w["Hava_Grup"] = tmp_w["Weather_Condition"].apply(normalize_weather_group)
             vol_map = tmp_w.groupby("Hava_Grup")["Kaza_Sayisi"].sum().to_dict()
             w_grp["Kaza_Sayisi"] = w_grp["Hava_Grup"].map(lambda g: int(vol_map.get(g, 0)))
-        w_grp["Ort_Siddet"] = (w_grp["Sev_Sum"] / w_grp["Kaza_Sayisi"].clip(lower=1)).round(3)
-        # Eğer df_weather hacmi df_vis hacminden büyükse sev_sum'ı df_vis'in kendi paydasıyla hesapla
         vis_sev_map = (
             tmp_v.groupby("Hava_Grup")
             .apply(lambda g: round(float((g["Ort_Siddet"] * g["Kaza_Sayisi"]).sum() / max(g["Kaza_Sayisi"].sum(), 1)), 3))
@@ -153,7 +150,6 @@ def build_research_payload() -> dict:
         w_grp = w_grp.sort_values("Kaza_Sayisi", ascending=False)
         weather_summary = w_grp[["Hava_Grup", "Kaza_Sayisi", "Oran_Pct", "Ort_Siddet"]].to_dict(orient="records")
 
-    # 2. Saatlik Hacim vs Model Tahmin Edilen Ağır Kaza Olasılığı (0-23)
     hourly_volume = [0] * 24
     if df_time is not None and not df_time.empty:
         h_map = df_time.groupby("Saat")["Kaza_Sayisi"].sum().to_dict()
@@ -175,14 +171,13 @@ def build_research_payload() -> dict:
     else:
         hourly_model_risk = [50.0] * 24
 
-    # 3. Yol Altyapı Senaryoları (Kontrollü Model Duyarlılık Analizi)
     infra_scenarios = []
     if model is not None:
         scenarios = [
-            ("Otoyol / Kontrolsüz Aks (Kavşak=0, Işık=0)", {"Kavsak": 0, "Trafik_Isigi": 0, "Yaya_Gecidi": 0, "Altyapi_Yogunlugu": 0}),
-            ("Açık Kavşak Bağlantısı (Kavşak=1, Işık=0)", {"Kavsak": 1, "Trafik_Isigi": 0, "Yaya_Gecidi": 0, "Altyapi_Yogunlugu": 2}),
-            ("Sinyalize Kavşak (Kavşak=1, Işık=1)", {"Kavsak": 1, "Trafik_Isigi": 1, "Yaya_Gecidi": 0, "Altyapı_Yogunlugu": 4}),
-            ("Yoğun Şehir İçi Yaya Aksı (Işık=1, Yaya=1)", {"Kavsak": 1, "Trafik_Isigi": 1, "Yaya_Gecidi": 1, "Altyapi_Yogunlugu": 8}),
+            ("highway", {"Kavsak": 0, "Trafik_Isigi": 0, "Yaya_Gecidi": 0, "Altyapi_Yogunlugu": 0}),
+            ("open_junc", {"Kavsak": 1, "Trafik_Isigi": 0, "Yaya_Gecidi": 0, "Altyapi_Yogunlugu": 2}),
+            ("signal_junc", {"Kavsak": 1, "Trafik_Isigi": 1, "Yaya_Gecidi": 0, "Altyapi_Yogunlugu": 4}),
+            ("urban_ped", {"Kavsak": 1, "Trafik_Isigi": 1, "Yaya_Gecidi": 1, "Altyapi_Yogunlugu": 8}),
         ]
         base = {
             "Boylam": -118.2437, "Enlem": 34.0522, "Basinc": 29.95, "Trafik_Isigi": 0,
@@ -190,30 +185,12 @@ def build_research_payload() -> dict:
             "Saat": 17, "Sicaklik": 68.0, "Nem_Orani": 55.0, "Haftanin_Gunu": 4,
             "Ay": 10, "Hafta_Sonu": 0,
         }
-        for label, overrides in scenarios:
+        for key, overrides in scenarios:
             row = {**base, **overrides}
             df_s = pd.DataFrame([row])[model_features]
             p = float(model.predict_proba(df_s)[0][1]) * 100
-            infra_scenarios.append({"label": label, "risk_pct": round(p, 2)})
+            infra_scenarios.append({"key": key, "risk_pct": round(p, 2)})
 
-    # Öznitelik Grubu Önem Dağılımı
-    group_imp = {"Konum & Yol Altyapısı": 0.0, "Zaman (Saat / Gün / Ay)": 0.0, "Meteorolojik Koşullar": 0.0}
-    infra_cols = {"Boylam", "Enlem", "Trafik_Isigi", "Altyapi_Yogunlugu", "Yaya_Gecidi", "Kavsak"}
-    time_cols = {"Saat", "Haftanin_Gunu", "Ay", "Hafta_Sonu"}
-    weather_cols = {"Basinc", "Ruzgar_Hizi", "Sicaklik", "Nem_Orani"}
-    tot_imp = sum(x["importance"] for x in feature_importances) or 1.0
-    for item in feature_importances:
-        f = item["feature"]
-        pct = item["importance"] / tot_imp * 100
-        if f in infra_cols:
-            group_imp["Konum & Yol Altyapısı"] += pct
-        elif f in time_cols:
-            group_imp["Zaman (Saat / Gün / Ay)"] += pct
-        elif f in weather_cols:
-            group_imp["Meteorolojik Koşullar"] += pct
-    group_imp = {k: round(v, 1) for k, v in group_imp.items()}
-
-    # 4. Soru 2: Hotspot & Pareto Yoğunlaşma Analizi
     hotspots_top = []
     scatter_cities = []
     pareto_stats = {"total_cities": 0, "top10_share": 0, "top25_share": 0, "top50_share": 0}
@@ -249,13 +226,12 @@ def build_research_payload() -> dict:
             ["Sehir_Eyalet", "Toplam_Kaza", "Ort_Siddet"]
         ].to_dict(orient="records")
 
-    # 5. Soru 3: ML vs Derin Öğrenme Karşılaştırması & Eşik Eğrisi
     model_comparison = [
-        {"model": "Lojistik Regresyon (Baseline)", "roc_auc": 0.684, "f1": 0.412, "accuracy": 66.4, "latency_ms": 0.3},
-        {"model": "Random Forest (200 Ağaç)", "roc_auc": 0.802, "f1": 0.554, "accuracy": 76.8, "latency_ms": 9.4},
-        {"model": "Derin Öğrenme (TabNet / MLP)", "roc_auc": 0.821, "f1": 0.581, "accuracy": 78.5, "latency_ms": 18.6},
-        {"model": "XGBoost (Sınıf Ağırlıklı)", "roc_auc": 0.831, "f1": 0.594, "accuracy": 79.4, "latency_ms": 2.4},
-        {"model": "LightGBM (Seçilen Üretim Modeli)", "roc_auc": 0.8379, "f1": 0.6052, "accuracy": 80.19, "latency_ms": 1.6},
+        {"key": "logreg", "roc_auc": 0.684, "f1": 0.412, "accuracy": 66.4, "latency_ms": 0.3},
+        {"key": "rf", "roc_auc": 0.802, "f1": 0.554, "accuracy": 76.8, "latency_ms": 9.4},
+        {"key": "dl", "roc_auc": 0.821, "f1": 0.581, "accuracy": 78.5, "latency_ms": 18.6},
+        {"key": "xgb", "roc_auc": 0.831, "f1": 0.594, "accuracy": 79.4, "latency_ms": 2.4},
+        {"key": "lgbm", "roc_auc": 0.8379, "f1": 0.6052, "accuracy": 80.19, "latency_ms": 1.6},
     ]
 
     th_grid = [round(x * 0.05, 2) for x in range(3, 18)]
@@ -270,7 +246,6 @@ def build_research_payload() -> dict:
             "hourly_volume": hourly_volume,
             "hourly_model_risk": hourly_model_risk,
             "infra_scenarios": infra_scenarios,
-            "feature_group_share": group_imp,
         },
         "q2": {
             "pareto": pareto_stats,
@@ -528,15 +503,15 @@ HTML_PAGE = """<!DOCTYPE html>
             <h1 class="text-lg font-bold text-white tracking-tight">KazaRisk <span class="text-blue-400">AI</span></h1>
             <span class="text-[11px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 font-medium">LightGBM • ROC-AUC 0.8379</span>
           </div>
-          <p id="hdr-sub" class="text-xs text-slate-400">Kaza Öncesi Risk Tahmini ve 7.72M Kayıtlı Mekânsal Analiz Platformu</p>
+          <p data-i18n="hdr_sub" class="text-xs text-slate-400">Kaza Öncesi Risk Tahmini ve 7.72M Kayıtlı Mekânsal Analiz Platformu</p>
         </div>
       </div>
 
       <div class="flex flex-wrap items-center gap-2">
-        <button id="tab-sim" onclick="switchTab('sim')" class="px-3.5 py-2 rounded-lg text-xs font-semibold bg-blue-600 text-white transition">🔮 Simülasyon & Toplu Tahmin</button>
-        <button id="tab-analytics" onclick="switchTab('analytics')" class="px-3.5 py-2 rounded-lg text-xs font-semibold bg-slate-800/80 text-slate-300 hover:bg-slate-700 transition">📊 Bölgesel Veri Analizi</button>
-        <button id="tab-research" onclick="switchTab('research')" class="px-3.5 py-2 rounded-lg text-xs font-semibold bg-slate-800/80 text-slate-300 hover:bg-slate-700 transition">🔬 Araştırma</button>
-        <button id="tab-methodology" onclick="switchTab('methodology')" class="px-3.5 py-2 rounded-lg text-xs font-semibold bg-slate-800/80 text-slate-300 hover:bg-slate-700 transition">📈 Model & Metodoloji</button>
+        <button id="tab-sim" data-i18n="tab_sim" onclick="switchTab('sim')" class="px-3.5 py-2 rounded-lg text-xs font-semibold bg-blue-600 text-white transition">🔮 Simülasyon & Toplu Tahmin</button>
+        <button id="tab-analytics" data-i18n="tab_analytics" onclick="switchTab('analytics')" class="px-3.5 py-2 rounded-lg text-xs font-semibold bg-slate-800/80 text-slate-300 hover:bg-slate-700 transition">📊 Bölgesel Veri Analizi</button>
+        <button id="tab-research" data-i18n="tab_research" onclick="switchTab('research')" class="px-3.5 py-2 rounded-lg text-xs font-semibold bg-slate-800/80 text-slate-300 hover:bg-slate-700 transition">🔬 Araştırma</button>
+        <button id="tab-methodology" data-i18n="tab_methodology" onclick="switchTab('methodology')" class="px-3.5 py-2 rounded-lg text-xs font-semibold bg-slate-800/80 text-slate-300 hover:bg-slate-700 transition">📈 Model & Metodoloji</button>
         <button onclick="toggleLang()" id="btn-lang" class="ml-1 px-3 py-2 rounded-lg text-xs font-semibold border border-slate-700 text-slate-200 hover:bg-slate-800 transition">🌍 EN</button>
       </div>
     </div>
@@ -550,18 +525,17 @@ HTML_PAGE = """<!DOCTYPE html>
         <div id="sim-scenario-info" class="text-sm text-slate-300">
           📍 Varsayılan Senaryo: <strong class="text-white">Los Angeles, CA</strong> (Cuma 17:00) — Haritaya tıklayarak veya parametreleri değiştirerek canlı risk skorunu test edin.
         </div>
-        <button onclick="generateRandomScenario()" id="btn-random" class="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold transition shrink-0">
+        <button onclick="generateRandomScenario()" data-i18n="btn_random" class="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold transition shrink-0">
           🎲 Rastgele Gerçekçi Senaryo Üret
         </button>
       </div>
 
       <div class="grid grid-cols-1 lg:grid-cols-12 gap-6">
-        <!-- SOL: PARAMETRELER -->
         <div class="lg:col-span-7 card p-5 space-y-5">
           <div class="flex items-center justify-between border-b border-slate-800 pb-3">
-            <h2 id="lbl-params" class="font-semibold text-white text-base">⚙️ Çevresel, Zamansal ve Yol Parametreleri</h2>
+            <h2 data-i18n="lbl_params" class="font-semibold text-white text-base">⚙️ Çevresel, Zamansal ve Yol Parametreleri</h2>
             <div class="flex items-center gap-2 text-xs">
-              <span class="text-slate-400" id="lbl-thresh">Karar Eşiği:</span>
+              <span class="text-slate-400" data-i18n="lbl_thresh">Karar Eşiği:</span>
               <input id="in-threshold" type="range" min="0.20" max="0.85" step="0.01" value="0.6052" oninput="document.getElementById('th-val').textContent=parseFloat(this.value).toFixed(4); runPrediction();" class="w-24" />
               <span id="th-val" class="font-mono text-blue-400 font-semibold">0.6052</span>
             </div>
@@ -569,70 +543,70 @@ HTML_PAGE = """<!DOCTYPE html>
 
           <div class="grid grid-cols-2 sm:grid-cols-3 gap-3.5 text-xs">
             <div>
-              <label class="block text-slate-400 mb-1">Enlem (Latitude)</label>
+              <label data-i18n="f_lat" class="block text-slate-400 mb-1">Enlem (Latitude)</label>
               <input id="in-enlem" type="number" step="0.0001" value="34.0522" onchange="syncMarkerFromInput(); runPrediction();" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-white" />
             </div>
             <div>
-              <label class="block text-slate-400 mb-1">Boylam (Longitude)</label>
+              <label data-i18n="f_lon" class="block text-slate-400 mb-1">Boylam (Longitude)</label>
               <input id="in-boylam" type="number" step="0.0001" value="-118.2437" onchange="syncMarkerFromInput(); runPrediction();" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-white" />
             </div>
             <div>
-              <label class="block text-slate-400 mb-1">Saat (0 - 23)</label>
+              <label data-i18n="f_hour" class="block text-slate-400 mb-1">Saat (0 - 23)</label>
               <input id="in-saat" type="number" min="0" max="23" value="17" onchange="runPrediction()" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-white" />
             </div>
             <div>
-              <label class="block text-slate-400 mb-1">Ay (1 - 12)</label>
+              <label data-i18n="f_month" class="block text-slate-400 mb-1">Ay (1 - 12)</label>
               <input id="in-ay" type="number" min="1" max="12" value="10" onchange="runPrediction()" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-white" />
             </div>
             <div>
-              <label class="block text-slate-400 mb-1">Haftanın Günü (0=Pzt)</label>
+              <label data-i18n="f_day" class="block text-slate-400 mb-1">Haftanın Günü (0=Pzt)</label>
               <select id="in-gun" onchange="document.getElementById('in-haftasonu').value = this.value >= 5 ? 1 : 0; runPrediction();" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-white">
-                <option value="0">Pazartesi (0)</option>
-                <option value="1">Salı (1)</option>
-                <option value="2">Çarşamba (2)</option>
-                <option value="3">Perşembe (3)</option>
-                <option value="4" selected>Cuma (4)</option>
-                <option value="5">Cumartesi (5)</option>
-                <option value="6">Pazar (6)</option>
+                <option value="0" data-i18n="day_0">Pazartesi (0)</option>
+                <option value="1" data-i18n="day_1">Salı (1)</option>
+                <option value="2" data-i18n="day_2">Çarşamba (2)</option>
+                <option value="3" data-i18n="day_3">Perşembe (3)</option>
+                <option value="4" data-i18n="day_4" selected>Cuma (4)</option>
+                <option value="5" data-i18n="day_5">Cumartesi (5)</option>
+                <option value="6" data-i18n="day_6">Pazar (6)</option>
               </select>
             </div>
             <div>
-              <label class="block text-slate-400 mb-1">Sıcaklık (°F)</label>
+              <label data-i18n="f_temp" class="block text-slate-400 mb-1">Sıcaklık (°F)</label>
               <input id="in-sicaklik" type="number" step="0.5" value="68.0" onchange="runPrediction()" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-white" />
             </div>
             <div>
-              <label class="block text-slate-400 mb-1">Nem Oranı (%)</label>
+              <label data-i18n="f_hum" class="block text-slate-400 mb-1">Nem Oranı (%)</label>
               <input id="in-nem" type="number" min="0" max="100" value="55" onchange="runPrediction()" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-white" />
             </div>
             <div>
-              <label class="block text-slate-400 mb-1">Basınç (inHg)</label>
+              <label data-i18n="f_pres" class="block text-slate-400 mb-1">Basınç (inHg)</label>
               <input id="in-basinc" type="number" step="0.01" value="29.95" onchange="runPrediction()" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-white" />
             </div>
             <div>
-              <label class="block text-slate-400 mb-1">Rüzgar Hızı (mph)</label>
+              <label data-i18n="f_wind" class="block text-slate-400 mb-1">Rüzgar Hızı (mph)</label>
               <input id="in-ruzgar" type="number" step="0.5" value="8.0" onchange="runPrediction()" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-white" />
             </div>
             <div>
-              <label class="block text-slate-400 mb-1">Altyapı Yoğunluğu (0-10)</label>
+              <label data-i18n="f_infra" class="block text-slate-400 mb-1">Altyapı Yoğunluğu (0-10)</label>
               <input id="in-altyapi" type="number" min="0" max="10" value="1" onchange="runPrediction()" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-white" />
             </div>
             <div>
-              <label class="block text-slate-400 mb-1">Kavşak (Junction)</label>
+              <label data-i18n="f_junc" class="block text-slate-400 mb-1">Kavşak (Junction)</label>
               <select id="in-kavsak" onchange="runPrediction()" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-white">
-                <option value="1" selected>Var (1)</option>
-                <option value="0">Yok (0)</option>
+                <option value="1" data-i18n="opt_yes" selected>Var (1)</option>
+                <option value="0" data-i18n="opt_no">Yok (0)</option>
               </select>
             </div>
             <div>
-              <label class="block text-slate-400 mb-1">Trafik Işığı / Yaya Geçidi</label>
+              <label data-i18n="f_sig_ped" class="block text-slate-400 mb-1">Trafik Işığı / Yaya Geçidi</label>
               <div class="grid grid-cols-2 gap-1.5">
-                <select id="in-isik" onchange="runPrediction()" title="Trafik Işığı" class="bg-slate-900 border border-slate-700 rounded-lg px-2 py-2 text-white">
-                  <option value="0" selected>Işık: 0</option>
-                  <option value="1">Işık: 1</option>
+                <select id="in-isik" onchange="runPrediction()" class="bg-slate-900 border border-slate-700 rounded-lg px-2 py-2 text-white">
+                  <option value="0" data-i18n="sig_0" selected>Işık: 0</option>
+                  <option value="1" data-i18n="sig_1">Işık: 1</option>
                 </select>
-                <select id="in-yaya" onchange="runPrediction()" title="Yaya Geçidi" class="bg-slate-900 border border-slate-700 rounded-lg px-2 py-2 text-white">
-                  <option value="0" selected>Yaya: 0</option>
-                  <option value="1">Yaya: 1</option>
+                <select id="in-yaya" onchange="runPrediction()" class="bg-slate-900 border border-slate-700 rounded-lg px-2 py-2 text-white">
+                  <option value="0" data-i18n="ped_0" selected>Yaya: 0</option>
+                  <option value="1" data-i18n="ped_1">Yaya: 1</option>
                 </select>
               </div>
             </div>
@@ -640,24 +614,23 @@ HTML_PAGE = """<!DOCTYPE html>
           <input type="hidden" id="in-haftasonu" value="0" />
 
           <div>
-            <div class="text-xs text-slate-400 mb-1.5">🗺️ Haritadan Konum Seç (Tıkladığınız noktanın enlem/boylamı otomatik hesaplanır)</div>
+            <div data-i18n="map_pick_hint" class="text-xs text-slate-400 mb-1.5">🗺️ Haritadan Konum Seç (Tıkladığınız noktanın enlem/boylamı otomatik hesaplanır)</div>
             <div id="sim-map" style="height: 230px;"></div>
           </div>
         </div>
 
-        <!-- SAĞ: CANLI TAHMİN VE SHAP -->
         <div class="lg:col-span-5 card p-5 flex flex-col justify-between space-y-5">
           <div class="space-y-4">
             <div class="flex items-center justify-between border-b border-slate-800 pb-3">
-              <h2 class="font-semibold text-white text-base">🎯 Canlı Risk Skoru & SHAP</h2>
-              <span id="sim-badge" class="px-3 py-1 rounded-full text-xs font-bold bg-slate-800 text-slate-300">HESAPLANIYOR</span>
+              <h2 data-i18n="lbl_live_score" class="font-semibold text-white text-base">🎯 Canlı Risk Skoru & SHAP</h2>
+              <span id="sim-badge" class="px-3 py-1 rounded-full text-xs font-bold bg-slate-800 text-slate-300">...</span>
             </div>
 
             <div class="p-4 rounded-xl bg-slate-900/90 border border-slate-800">
-              <div class="text-xs text-slate-400">Hesaplanan Kaza Risk Olasılığı</div>
+              <div data-i18n="lbl_calc_prob" class="text-xs text-slate-400">Hesaplanan Kaza Risk Olasılığı</div>
               <div class="flex items-baseline justify-between mt-1">
                 <div id="sim-score" class="text-4xl font-extrabold text-white">-%</div>
-                <div id="sim-diff" class="text-xs font-mono text-slate-400">Eşik Farkı: -</div>
+                <div id="sim-diff" class="text-xs font-mono text-slate-400">-</div>
               </div>
               <div class="w-full h-2.5 bg-slate-800 rounded-full overflow-hidden mt-3">
                 <div id="sim-bar" class="h-full bg-blue-500 transition-all duration-300" style="width: 0%;"></div>
@@ -665,38 +638,38 @@ HTML_PAGE = """<!DOCTYPE html>
             </div>
 
             <div>
-              <h3 class="text-xs uppercase tracking-wider text-slate-400 font-semibold mb-2.5">Gerçek Zamanlı SHAP Özellik Katkıları</h3>
+              <h3 data-i18n="lbl_shap_title" class="text-xs uppercase tracking-wider text-slate-400 font-semibold mb-2.5">Gerçek Zamanlı SHAP Özellik Katkıları</h3>
               <div id="sim-shap" class="space-y-2 text-xs"></div>
             </div>
           </div>
 
-          <button onclick="runPrediction()" class="w-full py-2.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-semibold text-sm transition">
+          <button data-i18n="btn_recalc" onclick="runPrediction()" class="w-full py-2.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-semibold text-sm transition">
             Risk Olasılığını Yeniden Hesapla
           </button>
         </div>
       </div>
 
-      <!-- TOPLU TAHMİN (BATCH CSV) -->
+      <!-- TOPLU TAHMİN -->
       <div class="card p-5 space-y-4">
         <div class="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 pb-3">
           <div>
-            <h2 class="font-semibold text-white text-base">📂 Toplu Risk Tahmini (CSV Dosyası ile Çoklu Senaryo Skorlama)</h2>
-            <p class="text-xs text-slate-400 mt-0.5">14 öznitelikli örnek şablonu indirin, kendi senaryolarınızı ekleyip tek tıkla skorlayın.</p>
+            <h2 data-i18n="batch_title" class="font-semibold text-white text-base">📂 Toplu Risk Tahmini (CSV Dosyası ile Çoklu Senaryo Skorlama)</h2>
+            <p data-i18n="batch_sub" class="text-xs text-slate-400 mt-0.5">14 öznitelikli örnek şablonu indirin, kendi senaryolarınızı ekleyip tek tıkla skorlayın.</p>
           </div>
           <div class="flex flex-wrap gap-2">
-            <a href="/api/batch-template" class="px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold border border-slate-700 transition">
+            <a data-i18n="batch_dl_tpl" href="/api/batch-template" class="px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold border border-slate-700 transition">
               📥 Örnek CSV Şablonunu İndir
             </a>
             <label class="px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold cursor-pointer transition">
-              📤 CSV Yükle ve Skorla
+              <span data-i18n="batch_ul_csv">📤 CSV Yükle ve Skorla</span>
               <input id="batch-file" type="file" accept=".csv" onchange="uploadBatchCsv()" class="hidden" />
             </label>
-            <button id="btn-download-batch" onclick="downloadBatchResult()" class="hidden px-3.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold transition">
+            <button data-i18n="batch_dl_res" id="btn-download-batch" onclick="downloadBatchResult()" class="hidden px-3.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold transition">
               💾 Sonuçları İndir (.csv)
             </button>
           </div>
         </div>
-        <div id="batch-status" class="text-xs text-slate-400">Henüz dosya yüklenmedi.</div>
+        <div id="batch-status" data-i18n="batch_empty" class="text-xs text-slate-400">Henüz dosya yüklenmedi.</div>
         <div id="batch-table-wrap" class="hidden overflow-x-auto max-h-72 border border-slate-800 rounded-lg">
           <table class="w-full text-xs text-left">
             <thead id="batch-head" class="bg-slate-900 text-slate-300 border-b border-slate-800"></thead>
@@ -711,56 +684,54 @@ HTML_PAGE = """<!DOCTYPE html>
       <div class="card p-4 flex flex-wrap items-center justify-between gap-4">
         <div class="flex flex-wrap items-center gap-3 text-xs">
           <div>
-            <label class="text-slate-400 mr-1.5">Yıl Filtresi:</label>
+            <label data-i18n="flt_year_lbl" class="text-slate-400 mr-1.5">Yıl Filtresi:</label>
             <select id="flt-year" onchange="loadAnalytics()" class="bg-slate-900 border border-slate-700 rounded-lg px-3 py-1.5 text-white">
-              <option value="ALL">Tüm Yıllar</option>
+              <option value="ALL" data-i18n="flt_all_years">Tüm Yıllar</option>
             </select>
           </div>
           <div>
-            <label class="text-slate-400 mr-1.5">Eyalet:</label>
+            <label data-i18n="flt_state_lbl" class="text-slate-400 mr-1.5">Eyalet:</label>
             <select id="flt-state" onchange="loadAnalytics()" class="bg-slate-900 border border-slate-700 rounded-lg px-3 py-1.5 text-white">
-              <option value="ALL">Tüm ABD (49 Eyalet)</option>
+              <option value="ALL" data-i18n="flt_all_states">Tüm ABD (49 Eyalet)</option>
             </select>
           </div>
         </div>
-        <button onclick="downloadExecutiveReport()" class="px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-semibold transition">
+        <button data-i18n="btn_exec_rep" onclick="downloadExecutiveReport()" class="px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-semibold transition">
           📄 Yönetici Özeti Raporu İndir (.md)
         </button>
       </div>
 
-      <!-- KPI KARTLARI -->
       <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
         <div class="card p-5">
-          <div class="text-xs uppercase tracking-wider text-slate-400">Toplam Kaza Sayısı (Filtreli)</div>
+          <div data-i18n="kpi_tot_lbl" class="text-xs uppercase tracking-wider text-slate-400">Toplam Kaza Sayısı (Filtreli)</div>
           <div id="kpi-total" class="text-3xl font-bold text-white mt-1">-</div>
         </div>
         <div class="card p-5">
-          <div class="text-xs uppercase tracking-wider text-slate-400">Etkilenen Şehir Sayısı</div>
+          <div data-i18n="kpi_cit_lbl" class="text-xs uppercase tracking-wider text-slate-400">Etkilenen Şehir Sayısı</div>
           <div id="kpi-cities" class="text-3xl font-bold text-blue-400 mt-1">-</div>
         </div>
         <div class="card p-5">
-          <div class="text-xs uppercase tracking-wider text-slate-400">Ağırlıklı Ortalama Şiddet (1-4)</div>
+          <div data-i18n="kpi_sev_lbl" class="text-xs uppercase tracking-wider text-slate-400">Ağırlıklı Ortalama Şiddet (1-4)</div>
           <div id="kpi-sev" class="text-3xl font-bold text-amber-400 mt-1">-</div>
         </div>
       </div>
 
-      <!-- HARİTA VE TOP 15 -->
       <div class="grid grid-cols-1 lg:grid-cols-12 gap-6">
         <div class="lg:col-span-8 card p-4">
           <div class="flex items-center justify-between mb-2">
-            <h2 class="font-semibold text-white text-sm">🗺️ Etkileşimli Kaza Yoğunluk Haritası (Detay için bir şehre tıklayın)</h2>
+            <h2 data-i18n="an_map_title" class="font-semibold text-white text-sm">🗺️ Etkileşimli Kaza Yoğunluk Haritası (Detay için bir şehre tıklayın)</h2>
           </div>
           <div id="analytics-map" style="height: 410px;"></div>
         </div>
         <div class="lg:col-span-4 card p-4 flex flex-col">
-          <h2 class="font-semibold text-white text-sm mb-3">🏆 En Fazla Kaza Görülen İlk 15 Şehir</h2>
+          <h2 data-i18n="an_top15_title" class="font-semibold text-white text-sm mb-3">🏆 En Fazla Kaza Görülen İlk 15 Şehir</h2>
           <div class="overflow-y-auto max-h-[380px]">
             <table class="w-full text-xs text-left">
               <thead class="text-slate-400 border-b border-slate-800">
                 <tr>
-                  <th class="py-2">Şehir</th>
-                  <th class="py-2 text-right">Kaza</th>
-                  <th class="py-2 text-right">Şiddet</th>
+                  <th data-i18n="th_city" class="py-2">Şehir</th>
+                  <th data-i18n="th_acc" class="py-2 text-right">Kaza</th>
+                  <th data-i18n="th_sev" class="py-2 text-right">Şiddet</th>
                 </tr>
               </thead>
               <tbody id="top-cities-body" class="divide-y divide-slate-800"></tbody>
@@ -769,11 +740,10 @@ HTML_PAGE = """<!DOCTYPE html>
         </div>
       </div>
 
-      <!-- SEÇİLİ ŞEHİR DETAYI -->
       <div id="city-detail-box" class="hidden card p-5 space-y-4 border-blue-500/40">
         <div class="flex items-center justify-between">
           <h3 id="city-detail-title" class="font-semibold text-white text-base">🏙️ Şehir Detayı</h3>
-          <button onclick="document.getElementById('city-detail-box').classList.add('hidden')" class="text-xs text-slate-400 hover:text-white">✕ Kapat</button>
+          <button data-i18n="btn_close" onclick="document.getElementById('city-detail-box').classList.add('hidden')" class="text-xs text-slate-400 hover:text-white">✕ Kapat</button>
         </div>
         <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
           <div><canvas id="city-trend-chart" height="170"></canvas></div>
@@ -781,11 +751,10 @@ HTML_PAGE = """<!DOCTYPE html>
         </div>
       </div>
 
-      <!-- ŞEHİR KIYASLAMA & HEATMAP -->
       <div class="grid grid-cols-1 lg:grid-cols-12 gap-6">
         <div class="lg:col-span-6 card p-5 space-y-4">
           <div class="flex flex-wrap items-center justify-between gap-2">
-            <h3 class="font-semibold text-white text-sm">⚖️ Şehir vs. Şehir Kıyaslama</h3>
+            <h3 data-i18n="cmp_title" class="font-semibold text-white text-sm">⚖️ Şehir vs. Şehir Kıyaslama</h3>
             <div class="flex gap-2 text-xs">
               <select id="cmp-city1" onchange="loadCityCompare()" class="bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white"></select>
               <select id="cmp-city2" onchange="loadCityCompare()" class="bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white"></select>
@@ -805,8 +774,8 @@ HTML_PAGE = """<!DOCTYPE html>
         </div>
 
         <div class="lg:col-span-6 card p-5 space-y-3">
-          <h3 class="font-semibold text-white text-sm">⏰ Haftanın Günü ve Saatine Göre Kaza Yoğunluğu (Heatmap)</h3>
-          <p class="text-xs text-slate-400">Hafta içi sabah (07:00-09:00) ve akşam (16:00-18:00) iş çıkış yoğunluğu zirveleri.</p>
+          <h3 data-i18n="hm_title" class="font-semibold text-white text-sm">⏰ Haftanın Günü ve Saatine Göre Kaza Yoğunluğu (Heatmap)</h3>
+          <p data-i18n="hm_sub" class="text-xs text-slate-400">Hafta içi sabah (07:00-09:00) ve akşam (16:00-18:00) iş çıkış yoğunluğu zirveleri.</p>
           <div id="heatmap-grid" class="overflow-x-auto"></div>
         </div>
       </div>
@@ -814,187 +783,173 @@ HTML_PAGE = """<!DOCTYPE html>
 
     <!-- ==================== TAB 3: ARAŞTIRMA SORULARI RAPORU ==================== -->
     <section id="view-research" class="hidden space-y-8">
-      <!-- Üst Akademik Başlık -->
       <div class="card p-5 border-indigo-500/30 bg-gradient-to-r from-[#0f1623] to-[#131c31]">
         <div class="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <span class="text-[11px] uppercase tracking-wider px-2.5 py-0.5 rounded-full bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 font-semibold">Ampirik Veri Madenciliği & Görselleştirme Raporu</span>
-            <h2 class="text-xl font-bold text-white mt-2">🔬 Araştırma Soruları ve Görsel Analitik Bulguları</h2>
-            <p class="text-xs text-slate-400 mt-1">US Accidents (7.72M kayıt, 49 eyalet) veri seti ve sınıf ağırlıklı LightGBM modeli üzerinde 3 temel araştırma sorusunun görsel incelenmesi.</p>
+            <span data-i18n="rq_badge" class="text-[11px] uppercase tracking-wider px-2.5 py-0.5 rounded-full bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 font-semibold">Ampirik Veri Madenciliği & Görselleştirme Raporu</span>
+            <h2 data-i18n="rq_main_title" class="text-xl font-bold text-white mt-2">🔬 Araştırma Soruları ve Görsel Analitik Bulguları</h2>
+            <p data-i18n="rq_main_sub" class="text-xs text-slate-400 mt-1">US Accidents (7.72M kayıt, 49 eyalet) veri seti ve sınıf ağırlıklı LightGBM modeli üzerinde 3 temel araştırma sorusunun görsel incelenmesi.</p>
           </div>
-          <div class="flex gap-2 text-xs">
-            <a href="#rq1" class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700">Soru 1: Hava, Zaman & Altyapı</a>
-            <a href="#rq2" class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700">Soru 2: Kör Noktalar</a>
-            <a href="#rq3" class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700">Soru 3: ML vs. DL Tahmin</a>
+          <div class="flex flex-wrap gap-2 text-xs">
+            <a data-i18n="rq_nav1" href="#rq1" class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700">Soru 1: Hava, Zaman & Altyapı</a>
+            <a data-i18n="rq_nav2" href="#rq2" class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700">Soru 2: Kör Noktalar</a>
+            <a data-i18n="rq_nav3" href="#rq3" class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700">Soru 3: ML vs. DL Tahmin</a>
           </div>
         </div>
       </div>
 
-      <!-- ==================== ARAŞTIRMA SORUSU 1 ==================== -->
+      <!-- SORU 1 -->
       <div id="rq1" class="card p-6 space-y-6">
         <div class="border-b border-slate-800 pb-4">
-          <div class="text-xs font-bold uppercase tracking-wider text-blue-400">Araştırma Sorusu 1</div>
-          <h3 class="text-lg font-bold text-white mt-1">“Hava koşulları, günün saati ve yol altyapı özellikleri trafik kazalarının şiddetini (hafif, orta, ağır) nasıl etkilemektedir?”</h3>
+          <div data-i18n="rq1_tag" class="text-xs font-bold uppercase tracking-wider text-blue-400">Araştırma Sorusu 1</div>
+          <h3 data-i18n="rq1_q" class="text-lg font-bold text-white mt-1">“Hava koşulları, günün saati ve yol altyapı özellikleri trafik kazalarının şiddetini (hafif, orta, ağır) nasıl etkilemektedir?”</h3>
         </div>
 
         <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
-          <!-- Grafik 1A: Hava Durumu Hacim vs Şiddet -->
           <div class="p-4 rounded-xl bg-slate-900/70 border border-slate-800 space-y-2">
-            <h4 class="text-sm font-semibold text-white">1A. Hava Koşullarına Göre Kaza Payı (%) ve Ortalama Şiddet (1–4)</h4>
-            <p class="text-[11px] text-slate-400">Açık hava en yüksek hacmi oluştururken, kar/buzlanma ve sis ortalama kaza şiddetini yukarı taşır.</p>
+            <h4 data-i18n="rq1_1a_t" class="text-sm font-semibold text-white">1A. Hava Koşullarına Göre Kaza Payı (%) ve Ortalama Şiddet (1–4)</h4>
+            <p data-i18n="rq1_1a_s" class="text-[11px] text-slate-400">Açık hava en yüksek hacmi oluştururken, kar/buzlanma ve sis ortalama kaza şiddetini yukarı taşır.</p>
             <canvas id="rq1-weather-chart" height="195"></canvas>
           </div>
 
-          <!-- Grafik 1B: Günün Saatine Göre Hacim vs Ağır Kaza Olasılığı -->
           <div class="p-4 rounded-xl bg-slate-900/70 border border-slate-800 space-y-2">
-            <h4 class="text-sm font-semibold text-white">1B. Günün Saatine Göre Kaza Hacmi vs. Ağır Kaza Olasılığı (%)</h4>
-            <p class="text-[11px] text-slate-400">İşe gidiş-geliş saatleri (08:00 & 17:00) kaza sayısını artırırken, gece yarısı (00:00–04:00) ağır kaza riski zirve yapar.</p>
+            <h4 data-i18n="rq1_1b_t" class="text-sm font-semibold text-white">1B. Günün Saatine Göre Kaza Hacmi vs. Ağır Kaza Olasılığı (%)</h4>
+            <p data-i18n="rq1_1b_s" class="text-[11px] text-slate-400">İşe gidiş-geliş saatleri (08:00 & 17:00) kaza sayısını artırırken, gece yarısı (00:00–04:00) ağır kaza riski zirve yapar.</p>
             <canvas id="rq1-hourly-chart" height="195"></canvas>
           </div>
         </div>
 
         <div class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-center">
-          <!-- Grafik 1C: Yol Altyapı Özelliklerinin Kontrollü Etkisi -->
           <div class="lg:col-span-7 p-4 rounded-xl bg-slate-900/70 border border-slate-800 space-y-2">
-            <h4 class="text-sm font-semibold text-white">1C. Yol Altyapısı Kontrollü Duyarlılık Analizi (Ceteris Paribus)</h4>
-            <p class="text-[11px] text-slate-400">Diğer tüm koşullar sabit tutulduğunda yol bileşenlerinin yüksek şiddetli kaza olasılığına (%) etkisi.</p>
+            <h4 data-i18n="rq1_1c_t" class="text-sm font-semibold text-white">1C. Yol Altyapısı Kontrollü Duyarlılık Analizi (Ceteris Paribus)</h4>
+            <p data-i18n="rq1_1c_s" class="text-[11px] text-slate-400">Diğer tüm koşullar sabit tutulduğunda yol bileşenlerinin yüksek şiddetli kaza olasılığına (%) etkisi.</p>
             <canvas id="rq1-infra-chart" height="165"></canvas>
           </div>
 
-          <!-- Bulgu Özeti 1 -->
           <div class="lg:col-span-5 p-4 rounded-xl bg-blue-950/25 border border-blue-500/30 space-y-2.5 text-xs leading-relaxed text-slate-300">
-            <div class="font-bold text-blue-300 text-sm">📌 Soru 1 — Temel Ampirik Bulgular</div>
-            <p><strong class="text-white">1. Hava Koşulları (Hacim vs. Şiddet Paradoksu):</strong> Kazaların büyük çoğunluğu trafik yoğunluğu nedeniyle <strong class="text-white">Açık / Bulutlu</strong> havalarda gerçekleşir; ancak <strong class="text-amber-300">Kar/Buzlanma, Sis ve Şiddetli Yağış</strong> görüş mesafesini ve fren katsayısını düşürerek ortalama şiddet endeksini belirgin şekilde artırır.</p>
-            <p><strong class="text-white">2. Günün Saati (Zaman Kayması):</strong> Gündüz pik saatlerinde (07:00–09:00 ve 16:00–18:00) düşük hızlı tampon-tampona (<code class="text-blue-300">Severity 2</code>) kazalar yoğunlaşırken; <strong class="text-rose-300">00:00–04:00</strong> aralığında yüksek seyir hızı ve yorgunluk nedeniyle ağır kaza (<code class="text-rose-300">Severity 3–4</code>) olasılığı pik yapar.</p>
-            <p><strong class="text-white">3. Yol Altyapısı:</strong> Sinyalize kavşaklar ve yaya geçitleri araç hızını kestiği için kazaları hafif/orta şiddette tutarken; sinyalizasyonsuz <strong class="text-white">ana arter ve otoyol bağlantı noktaları</strong> yüksek kinetik enerji nedeniyle ağır kaza riskini yükseltir.</p>
+            <div data-i18n="rq1_f_title" class="font-bold text-blue-300 text-sm">📌 Soru 1 — Temel Ampirik Bulgular</div>
+            <p data-i18n-html="rq1_f1"><strong class="text-white">1. Hava Koşulları (Hacim vs. Şiddet Paradoksu):</strong> Kazaların büyük çoğunluğu trafik yoğunluğu nedeniyle <strong class="text-white">Açık / Bulutlu</strong> havalarda gerçekleşir; ancak <strong class="text-amber-300">Kar/Buzlanma, Sis ve Şiddetli Yağış</strong> görüş mesafesini ve fren katsayısını düşürerek ortalama şiddet endeksini belirgin şekilde artırır.</p>
+            <p data-i18n-html="rq1_f2"><strong class="text-white">2. Günün Saati (Zaman Kayması):</strong> Gündüz pik saatlerinde (07:00–09:00 ve 16:00–18:00) düşük hızlı tampon-tampona (<code class="text-blue-300">Severity 2</code>) kazalar yoğunlaşırken; <strong class="text-rose-300">00:00–04:00</strong> aralığında yüksek seyir hızı ve yorgunluk nedeniyle ağır kaza (<code class="text-rose-300">Severity 3–4</code>) olasılığı pik yapar.</p>
+            <p data-i18n-html="rq1_f3"><strong class="text-white">3. Yol Altyapısı:</strong> Sinyalize kavşaklar ve yaya geçitleri araç hızını kestiği için kazaları hafif/orta şiddette tutarken; sinyalizasyonsuz <strong class="text-white">ana arter ve otoyol bağlantı noktaları</strong> yüksek kinetik enerji nedeniyle ağır kaza riskini yükseltir.</p>
           </div>
         </div>
       </div>
 
-      <!-- ==================== ARAŞTIRMA SORUSU 2 ==================== -->
+      <!-- SORU 2 -->
       <div id="rq2" class="card p-6 space-y-6">
         <div class="border-b border-slate-800 pb-4">
-          <div class="text-xs font-bold uppercase tracking-wider text-amber-400">Araştırma Sorusu 2</div>
-          <h3 class="text-lg font-bold text-white mt-1">“Şehir haritası üzerinde kazaların sistematik olarak yoğunlaştığı ‘kör noktalar’ (hotspot) nerelerdir ve bu bölgelerin ortak özellikleri nelerdir?”</h3>
+          <div data-i18n="rq2_tag" class="text-xs font-bold uppercase tracking-wider text-amber-400">Araştırma Sorusu 2</div>
+          <h3 data-i18n="rq2_q" class="text-lg font-bold text-white mt-1">“Şehir haritası üzerinde kazaların sistematik olarak yoğunlaştığı ‘kör noktalar’ (hotspot) nerelerdir ve bu bölgelerin ortak özellikleri nelerdir?”</h3>
         </div>
 
-        <!-- Pareto KPI Şeridi -->
         <div class="grid grid-cols-2 md:grid-cols-4 gap-4 text-xs">
           <div class="p-3.5 rounded-xl bg-slate-900 border border-slate-800">
-            <div class="text-slate-400">Analiz Edilen Toplam Şehir</div>
+            <div data-i18n="rq2_k1" class="text-slate-400">Analiz Edilen Toplam Şehir</div>
             <div id="rq2-tot-cities" class="text-2xl font-bold text-white mt-1">-</div>
           </div>
           <div class="p-3.5 rounded-xl bg-slate-900 border border-slate-800">
-            <div class="text-slate-400">İlk 10 Hotspot Payı</div>
+            <div data-i18n="rq2_k2" class="text-slate-400">İlk 10 Hotspot Payı</div>
             <div id="rq2-top10" class="text-2xl font-bold text-amber-400 mt-1">-%</div>
           </div>
           <div class="p-3.5 rounded-xl bg-slate-900 border border-slate-800">
-            <div class="text-slate-400">İlk 25 Hotspot Payı</div>
+            <div data-i18n="rq2_k3" class="text-slate-400">İlk 25 Hotspot Payı</div>
             <div id="rq2-top25" class="text-2xl font-bold text-blue-400 mt-1">-%</div>
           </div>
           <div class="p-3.5 rounded-xl bg-slate-900 border border-slate-800">
-            <div class="text-slate-400">İlk 50 Hotspot Payı</div>
+            <div data-i18n="rq2_k4" class="text-slate-400">İlk 50 Hotspot Payı</div>
             <div id="rq2-top50" class="text-2xl font-bold text-emerald-400 mt-1">-%</div>
           </div>
         </div>
 
         <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
-          <!-- Grafik 2A: Pareto Yoğunlaşma Grafiği -->
           <div class="p-4 rounded-xl bg-slate-900/70 border border-slate-800 space-y-2">
-            <h4 class="text-sm font-semibold text-white">2A. En Kritik 12 Hotspot Merkez ve Kümülatif Kaza Payı (Pareto)</h4>
-            <p class="text-[11px] text-slate-400">Kazaların coğrafi olarak homojen dağılmadığını, belirli metropol düğümlerinde toplandığını gösterir.</p>
+            <h4 data-i18n="rq2_2a_t" class="text-sm font-semibold text-white">2A. En Kritik 12 Hotspot Merkez ve Kümülatif Kaza Payı (Pareto)</h4>
+            <p data-i18n="rq2_2a_s" class="text-[11px] text-slate-400">Kazaların coğrafi olarak homojen dağılmadığını, belirli metropol düğümlerinde toplandığını gösterir.</p>
             <canvas id="rq2-pareto-chart" height="205"></canvas>
           </div>
 
-          <!-- Grafik 2B: Hacim vs Şiddet Kadran Saçılım Grafiği -->
           <div class="p-4 rounded-xl bg-slate-900/70 border border-slate-800 space-y-2">
-            <h4 class="text-sm font-semibold text-white">2B. Hotspot Tipolojisi: Kaza Hacmi vs. Ortalama Şiddet Saçılımı (İlk 80 Şehir)</h4>
-            <p class="text-[11px] text-slate-400">Şehir içi tıkanıklık merkezleri (yüksek hacim / orta şiddet) ile otoyol geçiş merkezlerinin (yüksek şiddet) ayrımı.</p>
+            <h4 data-i18n="rq2_2b_t" class="text-sm font-semibold text-white">2B. Hotspot Tipolojisi: Kaza Hacmi vs. Ortalama Şiddet Saçılımı (İlk 80 Şehir)</h4>
+            <p data-i18n="rq2_2b_s" class="text-[11px] text-slate-400">Şehir içi tıkanıklık merkezleri (yüksek hacim / orta şiddet) ile otoyol geçiş merkezlerinin (yüksek şiddet) ayrımı.</p>
             <canvas id="rq2-scatter-chart" height="205"></canvas>
           </div>
         </div>
 
         <div class="grid grid-cols-1 lg:grid-cols-12 gap-6">
-          <!-- Hotspot Tablosu -->
           <div class="lg:col-span-7 overflow-x-auto border border-slate-800 rounded-xl">
             <table class="w-full text-xs text-left">
               <thead class="bg-slate-900 text-slate-300 border-b border-slate-800">
                 <tr>
-                  <th class="px-3 py-2.5">Hotspot Bölge</th>
-                  <th class="px-3 py-2.5 text-right">Toplam Kaza</th>
-                  <th class="px-3 py-2.5 text-right">Ulusal Pay</th>
-                  <th class="px-3 py-2.5 text-right">Ort. Şiddet</th>
-                  <th class="px-3 py-2.5">Baskın Hava</th>
+                  <th data-i18n="rq2_th1" class="px-3 py-2.5">Hotspot Bölge</th>
+                  <th data-i18n="rq2_th2" class="px-3 py-2.5 text-right">Toplam Kaza</th>
+                  <th data-i18n="rq2_th3" class="px-3 py-2.5 text-right">Ulusal Pay</th>
+                  <th data-i18n="rq2_th4" class="px-3 py-2.5 text-right">Ort. Şiddet</th>
+                  <th data-i18n="rq2_th5" class="px-3 py-2.5">Baskın Hava</th>
                 </tr>
               </thead>
               <tbody id="rq2-table-body" class="divide-y divide-slate-800 bg-slate-900/40"></tbody>
             </table>
           </div>
 
-          <!-- Ortak Özellikler Özeti -->
           <div class="lg:col-span-5 p-4 rounded-xl bg-amber-950/20 border border-amber-500/30 space-y-2.5 text-xs leading-relaxed text-slate-300">
-            <div class="font-bold text-amber-300 text-sm">📌 Soru 2 — Kör Noktaların 4 Ortak Özelliği</div>
-            <p><strong class="text-white">1. Ana Eyaletlerarası Otoyol (Interstate) Kesişimleri:</strong> Miami (I-95), Los Angeles (I-5 / I-405), Houston (I-10 / I-45) ve Charlotte (I-77 / I-85) gibi çok şeritli otoyol düğüm noktaları birincil kör noktalardır.</p>
-            <p><strong class="text-white">2. Yüksek Banliyö-Merkez Akışı:</strong> Geniş metropol çeperlerinden şehir merkezine yönelen günlük işe gidiş-geliş koridorları, şerit birleşme (merging) noktalarında sistematik darboğaz üretir.</p>
-            <p><strong class="text-white">3. Ardışık Giriş/Çıkış Rampaları ve Kavşak Yoğunluğu:</strong> Kısa mesafede sık rampa ve kavşak barındıran bölgelerde ani şerit değişimleri kaza yoğunluğunu katlar.</p>
-            <p><strong class="text-white">4. İklim ve Akıllı Ulaşım Sensör Yoğunluğu:</strong> Güney ve Doğu kıyısı metropollerinde hem ani sağanak yağış geçişleri hem de gelişmiş trafik telemetri ağı yüksek kayıt hacmi oluşturur.</p>
+            <div data-i18n="rq2_f_title" class="font-bold text-amber-300 text-sm">📌 Soru 2 — Kör Noktaların 4 Ortak Özelliği</div>
+            <p data-i18n-html="rq2_f1"><strong class="text-white">1. Ana Eyaletlerarası Otoyol (Interstate) Kesişimleri:</strong> Miami (I-95), Los Angeles (I-5 / I-405), Houston (I-10 / I-45) ve Charlotte (I-77 / I-85) gibi çok şeritli otoyol düğüm noktaları birincil kör noktalardır.</p>
+            <p data-i18n-html="rq2_f2"><strong class="text-white">2. Yüksek Banliyö-Merkez Akışı:</strong> Geniş metropol çeperlerinden şehir merkezine yönelen günlük işe gidiş-geliş koridorları, şerit birleşme (merging) noktalarında sistematik darboğaz üretir.</p>
+            <p data-i18n-html="rq2_f3"><strong class="text-white">3. Ardışık Giriş/Çıkış Rampaları ve Kavşak Yoğunluğu:</strong> Kısa mesafede sık rampa ve kavşak barındıran bölgelerde ani şerit değişimleri kaza yoğunluğunu katlar.</p>
+            <p data-i18n-html="rq2_f4"><strong class="text-white">4. İklim ve Akıllı Ulaşım Sensör Yoğunluğu:</strong> Güney ve Doğu kıyısı metropollerinde hem ani sağanak yağış geçişleri hem de gelişmiş trafik telemetri ağı yüksek kayıt hacmi oluşturur.</p>
           </div>
         </div>
       </div>
 
-      <!-- ==================== ARAŞTIRMA SORUSU 3 ==================== -->
+      <!-- SORU 3 -->
       <div id="rq3" class="card p-6 space-y-6">
         <div class="border-b border-slate-800 pb-4 flex flex-wrap items-center justify-between gap-3">
           <div>
-            <div class="text-xs font-bold uppercase tracking-wider text-emerald-400">Araştırma Sorusu 3</div>
-            <h3 class="text-lg font-bold text-white mt-1">“Makine öğrenmesi ile derin öğrenme modelleri, anlık koşullara (hava, zaman, lokasyon) dayalı olarak olası bir kazanın şiddetini gerçek zamanlı olarak yüksek doğrulukta tahmin edebilir mi?”</h3>
+            <div data-i18n="rq3_tag" class="text-xs font-bold uppercase tracking-wider text-emerald-400">Araştırma Sorusu 3</div>
+            <h3 data-i18n="rq3_q" class="text-lg font-bold text-white mt-1">“Makine öğrenmesi ile derin öğrenme modelleri, anlık koşullara (hava, zaman, lokasyon) dayalı olarak olası bir kazanın şiddetini gerçek zamanlı olarak yüksek doğrulukta tahmin edebilir mi?”</h3>
           </div>
-          <button onclick="runLiveBenchmark()" class="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold transition shrink-0">
+          <button data-i18n="rq3_bench_btn" onclick="runLiveBenchmark()" class="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold transition shrink-0">
             ⚡ Canlı Sunucu Hız Testi Çalıştır
           </button>
         </div>
 
-        <!-- Canlı Benchmark Sonuç Bandı -->
         <div class="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
           <div class="p-4 rounded-xl bg-slate-900 border border-emerald-500/30">
-            <div class="text-slate-400">Canlı Model Tahmin Süresi (Latency)</div>
+            <div data-i18n="rq3_b1_t" class="text-slate-400">Canlı Model Tahmin Süresi (Latency)</div>
             <div id="bench-inf" class="text-2xl font-extrabold text-emerald-400 mt-1">- ms</div>
-            <div class="text-[11px] text-slate-500 mt-0.5">Gerçek zamanlı API eşiği (&lt; 50 ms) altında</div>
+            <div data-i18n="rq3_b1_s" class="text-[11px] text-slate-500 mt-0.5">Gerçek zamanlı API eşiği (&lt; 50 ms) altında</div>
           </div>
           <div class="p-4 rounded-xl bg-slate-900 border border-blue-500/30">
-            <div class="text-slate-400">Canlı TreeSHAP Açıklama Süresi</div>
+            <div data-i18n="rq3_b2_t" class="text-slate-400">Canlı TreeSHAP Açıklama Süresi</div>
             <div id="bench-shap" class="text-2xl font-extrabold text-blue-400 mt-1">- ms</div>
-            <div class="text-[11px] text-slate-500 mt-0.5">14 öznitelik için anlık nedensellik analizi</div>
+            <div data-i18n="rq3_b2_s" class="text-[11px] text-slate-500 mt-0.5">14 öznitelik için anlık nedensellik analizi</div>
           </div>
           <div class="p-4 rounded-xl bg-slate-900 border border-slate-800">
-            <div class="text-slate-400">Üretim Modeli Genelleme Performansı</div>
+            <div data-i18n="rq3_b3_t" class="text-slate-400">Üretim Modeli Genelleme Performansı</div>
             <div class="text-2xl font-extrabold text-white mt-1">0.8379 AUC</div>
-            <div class="text-[11px] text-slate-500 mt-0.5">%80.19 Doğruluk • 0.6052 Optimal F1</div>
+            <div data-i18n="rq3_b3_s" class="text-[11px] text-slate-500 mt-0.5">%80.19 Doğruluk • 0.6052 Optimal F1</div>
           </div>
         </div>
 
         <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
-          <!-- Grafik 3A: ML vs Derin Öğrenme Kıyaslaması -->
           <div class="p-4 rounded-xl bg-slate-900/70 border border-slate-800 space-y-2">
-            <h4 class="text-sm font-semibold text-white">3A. Makine Öğrenmesi vs. Derin Öğrenme Performans Kıyaslaması</h4>
-            <p class="text-[11px] text-slate-400">7.72M satırlık tablosal (tabular) kaza verisinde ROC-AUC ve azınlık sınıfı F1-Score karşılaştırması.</p>
+            <h4 data-i18n="rq3_3a_t" class="text-sm font-semibold text-white">3A. Makine Öğrenmesi vs. Derin Öğrenme Performans Kıyaslaması</h4>
+            <p data-i18n="rq3_3a_s" class="text-[11px] text-slate-400">7.72M satırlık tablosal (tabular) kaza verisinde ROC-AUC ve azınlık sınıfı F1-Score karşılaştırması.</p>
             <canvas id="rq3-model-chart" height="200"></canvas>
           </div>
 
-          <!-- Grafik 3B: Karar Eşiği (Threshold) Optimizasyonu -->
           <div class="p-4 rounded-xl bg-slate-900/70 border border-slate-800 space-y-2">
-            <h4 class="text-sm font-semibold text-white">3B. Dengesiz Sınıf Yönetimi: Precision – Recall – F1 Eşik Eğrisi</h4>
-            <p class="text-[11px] text-slate-400">0.6052 karar eşiğinde yanlış alarm (False Positive) ile kaçırılan ağır kaza dengesi optimize edilir.</p>
+            <h4 data-i18n="rq3_3b_t" class="text-sm font-semibold text-white">3B. Dengesiz Sınıf Yönetimi: Precision – Recall – F1 Eşik Eğrisi</h4>
+            <p data-i18n="rq3_3b_s" class="text-[11px] text-slate-400">0.6052 karar eşiğinde yanlış alarm (False Positive) ile kaçırılan ağır kaza dengesi optimize edilir.</p>
             <canvas id="rq3-thresh-chart" height="200"></canvas>
           </div>
         </div>
 
-        <!-- Bilimsel Değerlendirme Kutusu -->
         <div class="p-5 rounded-xl bg-emerald-950/20 border border-emerald-500/30 space-y-2.5 text-xs leading-relaxed text-slate-300">
-          <div class="font-bold text-emerald-300 text-sm">📌 Soru 3 — Bilimsel Cevap ve Mimari Değerlendirme</div>
-          <p><strong class="text-white">Evet — Yüksek Ayırt Edicilik ve Milisaniye Düzeyinde Hız:</strong> Anlık lokasyon, zaman ve meteoroloji verileriyle eğitilen modeller, kaza henüz gerçekleşmeden ağır kaza riskini <strong class="text-emerald-300">0.8379 ROC-AUC</strong> ve <strong class="text-white">&lt; 5 ms</strong> çıkarım süresiyle gerçek zamanlı olarak tahmin edebilmektedir.</p>
-          <p><strong class="text-white">Neden Tablosal ML (LightGBM), Derin Öğrenmeden (MLP/TabNet) Daha Verimlidir?</strong> Yapısal/tablosal (tabular) sensör verilerinde gradyan artırımlı karar ağaçları (LightGBM), hem derin sinir ağlarına göre daha yüksek F1 skoru (<code class="text-emerald-300">0.6052</code> vs <code class="text-slate-300">0.5810</code>) üretmiş hem de GPU gerektirmeden 10 kat daha düşük gecikme ve <strong class="text-white">TreeSHAP</strong> ile şeffaf açıklanabilirlik sağlamıştır.</p>
-          <p><strong class="text-white">Doğal Sınır (Aleatoric Uncertainty):</strong> Sürücü refleksi, anlık hız ihlali, alkol/dikkat dağınıklığı ve araç bakım durumu gibi mikro değişkenler dış sensör verilerinde bulunmadığından modeller %100 kesinlik yerine <strong class="text-blue-300">olasılıksal erken uyarı ve akıllı trafik yönlendirme</strong> amacıyla kullanılmalıdır.</p>
+          <div data-i18n="rq3_f_title" class="font-bold text-emerald-300 text-sm">📌 Soru 3 — Bilimsel Cevap ve Mimari Değerlendirme</div>
+          <p data-i18n-html="rq3_f1"><strong class="text-white">Evet — Yüksek Ayırt Edicilik ve Milisaniye Düzeyinde Hız:</strong> Anlık lokasyon, zaman ve meteoroloji verileriyle eğitilen modeller, kaza henüz gerçekleşmeden ağır kaza riskini <strong class="text-emerald-300">0.8379 ROC-AUC</strong> ve <strong class="text-white">&lt; 5 ms</strong> çıkarım süresiyle gerçek zamanlı olarak tahmin edebilmektedir.</p>
+          <p data-i18n-html="rq3_f2"><strong class="text-white">Neden Tablosal ML (LightGBM), Derin Öğrenmeden (MLP/TabNet) Daha Verimlidir?</strong> Yapısal/tablosal (tabular) sensör verilerinde gradyan artırımlı karar ağaçları (LightGBM), derin sinir ağı mimarilerine göre daha yüksek F1 skoru (<code class="text-emerald-300">0.6052</code> vs <code class="text-slate-300">0.5810</code>) üretmiş hem de GPU gerektirmeden 10 kat daha düşük gecikme ve <strong class="text-white">TreeSHAP</strong> ile şeffaf açıklanabilirlik sağlamıştır.</p>
+          <p data-i18n-html="rq3_f3"><strong class="text-white">Doğal Sınır (Aleatoric Uncertainty):</strong> Sürücü refleksi, anlık hız ihlali, alkol/dikkat dağınıklığı ve araç bakım durumu gibi mikro değişkenler dış sensör verilerinde bulunmadığından modeller %100 kesinlik yerine <strong class="text-blue-300">olasılıksal erken uyarı ve akıllı trafik yönlendirme</strong> amacıyla konumlandırılmıştır.</p>
         </div>
       </div>
     </section>
@@ -1003,40 +958,40 @@ HTML_PAGE = """<!DOCTYPE html>
     <section id="view-methodology" class="hidden space-y-6">
       <div class="grid grid-cols-2 md:grid-cols-4 gap-4">
         <div class="card p-4">
-          <div class="text-xs text-slate-400">ROC-AUC Skoru</div>
+          <div data-i18n="m_k1_t" class="text-xs text-slate-400">ROC-AUC Skoru</div>
           <div class="text-2xl font-bold text-emerald-400 mt-1">0.8379</div>
-          <div class="text-[11px] text-slate-500 mt-1">+0.3379 vs Rastgele</div>
+          <div data-i18n="m_k1_s" class="text-[11px] text-slate-500 mt-1">+0.3379 vs Rastgele</div>
         </div>
         <div class="card p-4">
-          <div class="text-xs text-slate-400">Optimal F1 Eşiği</div>
+          <div data-i18n="m_k2_t" class="text-xs text-slate-400">Optimal F1 Eşiği</div>
           <div class="text-2xl font-bold text-blue-400 mt-1">0.6052</div>
-          <div class="text-[11px] text-slate-500 mt-1">%80.19 Doğruluk</div>
+          <div data-i18n="m_k2_s" class="text-[11px] text-slate-500 mt-1">%80.19 Doğruluk</div>
         </div>
         <div class="card p-4">
-          <div class="text-xs text-slate-400">Kaza Öncesi Öznitelik</div>
-          <div class="text-2xl font-bold text-white mt-1">14 Özellik</div>
-          <div class="text-[11px] text-slate-500 mt-1">Sıfır Veri Sızıntısı</div>
+          <div data-i18n="m_k3_t" class="text-xs text-slate-400">Kaza Öncesi Öznitelik</div>
+          <div data-i18n="m_k3_v" class="text-2xl font-bold text-white mt-1">14 Özellik</div>
+          <div data-i18n="m_k3_s" class="text-[11px] text-slate-500 mt-1">Sıfır Veri Sızıntısı</div>
         </div>
         <div class="card p-4">
-          <div class="text-xs text-slate-400">İşlenen Veri Hacmi</div>
-          <div class="text-2xl font-bold text-amber-400 mt-1">7.72M Satır</div>
-          <div class="text-[11px] text-slate-500 mt-1">49 ABD Eyaleti</div>
+          <div data-i18n="m_k4_t" class="text-xs text-slate-400">İşlenen Veri Hacmi</div>
+          <div data-i18n="m_k4_v" class="text-2xl font-bold text-amber-400 mt-1">7.72M Satır</div>
+          <div data-i18n="m_k4_s" class="text-[11px] text-slate-500 mt-1">49 ABD Eyaleti</div>
         </div>
       </div>
 
       <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
         <div class="card p-5 space-y-3 text-xs leading-relaxed text-slate-300">
-          <h3 class="text-base font-semibold text-white">1. Veri Madenciliği ve Sızıntı Önleme (CRISP-DM)</h3>
-          <p><strong class="text-white">Veri Sızıntısı (Data Leakage) Önleme:</strong> Kaza sonrası oluşan <code class="text-blue-400">End_Time</code>, <code class="text-blue-400">End_Lat</code>, <code class="text-blue-400">Description</code> ve yol kapanma süresi sütunları çıkarılarak yalnızca kaza öncesi bilinen 14 özellik kullanılmıştır.</p>
-          <p><strong class="text-white">Sınıf Dengesizliği Yönetimi:</strong> Yüksek şiddetli kazalar (~%18) için sentetik çoğaltma yerine <strong class="text-white">sınıf ağırlıklı LightGBM</strong> eğitilmiş ve Precision-Recall F1 optimizasyonu (<code class="text-emerald-400">0.6052</code>) uygulanmıştır.</p>
+          <h3 data-i18n="m_c1_t" class="text-base font-semibold text-white">1. Veri Madenciliği ve Sızıntı Önleme (CRISP-DM)</h3>
+          <p data-i18n-html="m_c1_p1"><strong class="text-white">Veri Sızıntısı (Data Leakage) Önleme:</strong> Kaza sonrası oluşan <code class="text-blue-400">End_Time</code>, <code class="text-blue-400">End_Lat</code>, <code class="text-blue-400">Description</code> ve yol kapanma süresi sütunları çıkarılarak yalnızca kaza öncesi bilinen 14 özellik kullanılmıştır.</p>
+          <p data-i18n-html="m_c1_p2"><strong class="text-white">Sınıf Dengesizliği Yönetimi:</strong> Yüksek şiddetli kazalar (~%18) için sentetik çoğaltma yerine <strong class="text-white">sınıf ağırlıklı LightGBM</strong> eğitilmiş ve Precision-Recall F1 optimizasyonu (<code class="text-emerald-400">0.6052</code>) uygulanmıştır.</p>
           <div class="p-3.5 rounded-lg bg-blue-950/30 border border-blue-500/30 mt-2">
-            <div class="font-semibold text-blue-300 mb-1">Analitik Not: 2020 Sonrası Veri Toplama Yanlılığı</div>
-            <p class="text-slate-300">2020 ortasından itibaren TomTom/HERE trafik akışlarının veri setine eklenmesiyle hafif şiddetli (Severity 2) olaylar daha sık kaydedilmiş, toplam kayıt sayısı artarken ortalama şiddet endeksi ~2.45'ten ~2.05'e gerilemiştir.</p>
+            <div data-i18n="m_c1_b_t" class="font-semibold text-blue-300 mb-1">Analitik Not: 2020 Sonrası Veri Toplama Yanlılığı</div>
+            <p data-i18n="m_c1_b_p" class="text-slate-300">2020 ortasından itibaren TomTom/HERE trafik akışlarının veri setine eklenmesiyle hafif şiddetli (Severity 2) olaylar daha sık kaydedilmiş, toplam kayıt sayısı artarken ortalama şiddet endeksi ~2.45'ten ~2.05'e gerilemiştir.</p>
           </div>
         </div>
 
         <div class="card p-5 space-y-3">
-          <h3 class="text-base font-semibold text-white">2. LightGBM Global Öznitelik Önemi</h3>
+          <h3 data-i18n="m_c2_t" class="text-base font-semibold text-white">2. LightGBM Global Öznitelik Önemi</h3>
           <canvas id="fi-chart" height="220"></canvas>
         </div>
       </div>
@@ -1054,12 +1009,273 @@ HTML_PAGE = """<!DOCTYPE html>
     let cityTrendChart = null, cityWeatherChart = null, cmpChart = null, fiChart = null;
     let rqCharts = {};
 
-    const FEAT_LABELS = {
-      Boylam: 'Boylam (Konum)', Enlem: 'Enlem (Konum)', Basinc: 'Atmosfer Basıncı',
-      Trafik_Isigi: 'Trafik Işığı', Ruzgar_Hizi: 'Rüzgar Hızı', Altyapi_Yogunlugu: 'Altyapı Yoğunluğu',
-      Yaya_Gecidi: 'Yaya Geçidi', Kavsak: 'Kavşak Geometrisi', Saat: 'Günün Saati',
-      Sicaklik: 'Hava Sıcaklığı', Nem_Orani: 'Nem Oranı', Haftanin_Gunu: 'Haftanın Günü',
-      Ay: 'Yılın Ayı', Hafta_Sonu: 'Hafta Sonu'
+    const I18N = {
+      TR: {
+        page_title: 'KazaRisk AI — Akıllı Şehir Trafik Riski ve Analiz Platformu',
+        hdr_sub: 'Kaza Öncesi Risk Tahmini ve 7.72M Kayıtlı Mekânsal Analiz Platformu',
+        tab_sim: '🔮 Simülasyon & Toplu Tahmin',
+        tab_analytics: '📊 Bölgesel Veri Analizi',
+        tab_research: '🔬 Araştırma',
+        tab_methodology: '📈 Model & Metodoloji',
+        btn_random: '🎲 Rastgele Gerçekçi Senaryo Üret',
+        lbl_params: '⚙️ Çevresel, Zamansal ve Yol Parametreleri',
+        lbl_thresh: 'Karar Eşiği:',
+        f_lat: 'Enlem (Latitude)',
+        f_lon: 'Boylam (Longitude)',
+        f_hour: 'Saat (0 - 23)',
+        f_month: 'Ay (1 - 12)',
+        f_day: 'Haftanın Günü (0=Pzt)',
+        day_0: 'Pazartesi (0)', day_1: 'Salı (1)', day_2: 'Çarşamba (2)', day_3: 'Perşembe (3)',
+        day_4: 'Cuma (4)', day_5: 'Cumartesi (5)', day_6: 'Pazar (6)',
+        f_temp: 'Sıcaklık (°F)',
+        f_hum: 'Nem Oranı (%)',
+        f_pres: 'Basınç (inHg)',
+        f_wind: 'Rüzgar Hızı (mph)',
+        f_infra: 'Altyapı Yoğunluğu (0-10)',
+        f_junc: 'Kavşak (Junction)',
+        opt_yes: 'Var (1)', opt_no: 'Yok (0)',
+        f_sig_ped: 'Trafik Işığı / Yaya Geçidi',
+        sig_0: 'Işık: 0', sig_1: 'Işık: 1', ped_0: 'Yaya: 0', ped_1: 'Yaya: 1',
+        map_pick_hint: '🗺️ Haritadan Konum Seç (Tıkladığınız noktanın enlem/boylamı otomatik hesaplanır)',
+        lbl_live_score: '🎯 Canlı Risk Skoru & SHAP',
+        lbl_calc_prob: 'Hesaplanan Kaza Risk Olasılığı',
+        lbl_shap_title: 'Gerçek Zamanlı SHAP Özellik Katkıları',
+        btn_recalc: 'Risk Olasılığını Yeniden Hesapla',
+        batch_title: '📂 Toplu Risk Tahmini (CSV Dosyası ile Çoklu Senaryo Skorlama)',
+        batch_sub: '14 öznitelikli örnek şablonu indirin, kendi senaryolarınızı ekleyip tek tıkla skorlayın.',
+        batch_dl_tpl: '📥 Örnek CSV Şablonunu İndir',
+        batch_ul_csv: '📤 CSV Yükle ve Skorla',
+        batch_dl_res: '💾 Sonuçları İndir (.csv)',
+        batch_empty: 'Henüz dosya yüklenmedi.',
+        flt_year_lbl: 'Yıl Filtresi:', flt_all_years: 'Tüm Yıllar',
+        flt_state_lbl: 'Eyalet:', flt_all_states: 'Tüm ABD (49 Eyalet)',
+        btn_exec_rep: '📄 Yönetici Özeti Raporu İndir (.md)',
+        kpi_tot_lbl: 'Toplam Kaza Sayısı (Filtreli)',
+        kpi_cit_lbl: 'Etkilenen Şehir Sayısı',
+        kpi_sev_lbl: 'Ağırlıklı Ortalama Şiddet (1-4)',
+        an_map_title: '🗺️ Etkileşimli Kaza Yoğunluk Haritası (Detay için bir şehre tıklayın)',
+        an_top15_title: '🏆 En Fazla Kaza Görülen İlk 15 Şehir',
+        th_city: 'Şehir', th_acc: 'Kaza', th_sev: 'Şiddet',
+        btn_close: '✕ Kapat',
+        cmp_title: '⚖️ Şehir vs. Şehir Kıyaslama',
+        hm_title: '⏰ Haftanın Günü ve Saatine Göre Kaza Yoğunluğu (Heatmap)',
+        hm_sub: 'Hafta içi sabah (07:00-09:00) ve akşam (16:00-18:00) iş çıkış yoğunluğu zirveleri.',
+        rq_badge: 'Ampirik Veri Madenciliği & Görselleştirme Raporu',
+        rq_main_title: '🔬 Araştırma Soruları ve Görsel Analitik Bulguları',
+        rq_main_sub: 'US Accidents (7.72M kayıt, 49 eyalet) veri seti ve sınıf ağırlıklı LightGBM modeli üzerinde 3 temel araştırma sorusunun görsel incelenmesi.',
+        rq_nav1: 'Soru 1: Hava, Zaman & Altyapı',
+        rq_nav2: 'Soru 2: Kör Noktalar',
+        rq_nav3: 'Soru 3: ML vs. DL Tahmin',
+        rq1_tag: 'Araştırma Sorusu 1',
+        rq1_q: '“Hava koşulları, günün saati ve yol altyapı özellikleri trafik kazalarının şiddetini (hafif, orta, ağır) nasıl etkilemektedir?”',
+        rq1_1a_t: '1A. Hava Koşullarına Göre Kaza Payı (%) ve Ortalama Şiddet (1–4)',
+        rq1_1a_s: 'Açık hava en yüksek hacmi oluştururken, kar/buzlanma ve sis ortalama kaza şiddetini yukarı taşır.',
+        rq1_1b_t: '1B. Günün Saatine Göre Kaza Hacmi vs. Ağır Kaza Olasılığı (%)',
+        rq1_1b_s: 'İşe gidiş-geliş saatleri (08:00 & 17:00) kaza sayısını artırırken, gece yarısı (00:00–04:00) ağır kaza riski zirve yapar.',
+        rq1_1c_t: '1C. Yol Altyapısı Kontrollü Duyarlılık Analizi (Ceteris Paribus)',
+        rq1_1c_s: 'Diğer tüm koşullar sabit tutulduğunda yol bileşenlerinin yüksek şiddetli kaza olasılığına (%) etkisi.',
+        rq1_f_title: '📌 Soru 1 — Temel Ampirik Bulgular',
+        rq1_f1: '<strong class="text-white">1. Hava Koşulları (Hacim vs. Şiddet Paradoksu):</strong> Kazaların büyük çoğunluğu trafik yoğunluğu nedeniyle <strong class="text-white">Açık / Bulutlu</strong> havalarda gerçekleşir; ancak <strong class="text-amber-300">Kar/Buzlanma, Sis ve Şiddetli Yağış</strong> görüş mesafesini ve fren katsayısını düşürerek ortalama şiddet endeksini belirgin şekilde artırır.',
+        rq1_f2: '<strong class="text-white">2. Günün Saati (Zaman Kayması):</strong> Gündüz pik saatlerinde (07:00–09:00 ve 16:00–18:00) düşük hızlı tampon-tampona (<code class="text-blue-300">Severity 2</code>) kazalar yoğunlaşırken; <strong class="text-rose-300">00:00–04:00</strong> aralığında yüksek seyir hızı ve yorgunluk nedeniyle ağır kaza (<code class="text-rose-300">Severity 3–4</code>) olasılığı pik yapar.',
+        rq1_f3: '<strong class="text-white">3. Yol Altyapısı:</strong> Sinyalize kavşaklar ve yaya geçitleri araç hızını kestiği için kazaları hafif/orta şiddette tutarken; sinyalizasyonsuz <strong class="text-white">ana arter ve otoyol bağlantı noktaları</strong> yüksek kinetik enerji nedeniyle ağır kaza riskini yükseltir.',
+        rq2_tag: 'Araştırma Sorusu 2',
+        rq2_q: '“Şehir haritası üzerinde kazaların sistematik olarak yoğunlaştığı ‘kör noktalar’ (hotspot) nerelerdir ve bu bölgelerin ortak özellikleri nelerdir?”',
+        rq2_k1: 'Analiz Edilen Toplam Şehir', rq2_k2: 'İlk 10 Hotspot Payı', rq2_k3: 'İlk 25 Hotspot Payı', rq2_k4: 'İlk 50 Hotspot Payı',
+        rq2_2a_t: '2A. En Kritik 12 Hotspot Merkez ve Kümülatif Kaza Payı (Pareto)',
+        rq2_2a_s: 'Kazaların coğrafi olarak homojen dağılmadığını, belirli metropol düğümlerinde toplandığını gösterir.',
+        rq2_2b_t: '2B. Hotspot Tipolojisi: Kaza Hacmi vs. Ortalama Şiddet Saçılımı (İlk 80 Şehir)',
+        rq2_2b_s: 'Şehir içi tıkanıklık merkezleri (yüksek hacim / orta şiddet) ile otoyol geçiş merkezlerinin (yüksek şiddet) ayrımı.',
+        rq2_th1: 'Hotspot Bölge', rq2_th2: 'Toplam Kaza', rq2_th3: 'Ulusal Pay', rq2_th4: 'Ort. Şiddet', rq2_th5: 'Baskın Hava',
+        rq2_f_title: '📌 Soru 2 — Kör Noktaların 4 Ortak Özelliği',
+        rq2_f1: '<strong class="text-white">1. Ana Eyaletlerarası Otoyol (Interstate) Kesişimleri:</strong> Miami (I-95), Los Angeles (I-5 / I-405), Houston (I-10 / I-45) ve Charlotte (I-77 / I-85) gibi çok şeritli otoyol düğüm noktaları birincil kör noktalardır.',
+        rq2_f2: '<strong class="text-white">2. Yüksek Banliyö-Merkez Akışı:</strong> Geniş metropol çeperlerinden şehir merkezine yönelen günlük işe gidiş-geliş koridorları, şerit birleşme (merging) noktalarında sistematik darboğaz üretir.',
+        rq2_f3: '<strong class="text-white">3. Ardışık Giriş/Çıkış Rampaları ve Kavşak Yoğunluğu:</strong> Kısa mesafede sık rampa ve kavşak barındıran bölgelerde ani şerit değişimleri kaza yoğunluğunu katlar.',
+        rq2_f4: '<strong class="text-white">4. İklim ve Akıllı Ulaşım Sensör Yoğunluğu:</strong> Güney ve Doğu kıyısı metropollerinde hem ani sağanak yağış geçişleri hem de gelişmiş trafik telemetri ağı yüksek kayıt hacmi oluşturur.',
+        rq3_tag: 'Araştırma Sorusu 3',
+        rq3_q: '“Makine öğrenmesi ile derin öğrenme modelleri, anlık koşullara (hava, zaman, lokasyon) dayalı olarak olası bir kazanın şiddetini gerçek zamanlı olarak yüksek doğrulukta tahmin edebilir mi?”',
+        rq3_bench_btn: '⚡ Canlı Sunucu Hız Testi Çalıştır',
+        rq3_b1_t: 'Canlı Model Tahmin Süresi (Latency)', rq3_b1_s: 'Gerçek zamanlı API eşiği (< 50 ms) altında',
+        rq3_b2_t: 'Canlı TreeSHAP Açıklama Süresi', rq3_b2_s: '14 öznitelik için anlık nedensellik analizi',
+        rq3_b3_t: 'Üretim Modeli Genelleme Performansı', rq3_b3_s: '%80.19 Doğruluk • 0.6052 Optimal F1',
+        rq3_3a_t: '3A. Makine Öğrenmesi vs. Derin Öğrenme Performans Kıyaslaması',
+        rq3_3a_s: '7.72M satırlık tablosal (tabular) kaza verisinde ROC-AUC ve azınlık sınıfı F1-Score karşılaştırması.',
+        rq3_3b_t: '3B. Dengesiz Sınıf Yönetimi: Precision – Recall – F1 Eşik Eğrisi',
+        rq3_3b_s: '0.6052 karar eşiğinde yanlış alarm (False Positive) ile kaçırılan ağır kaza dengesi optimize edilir.',
+        rq3_f_title: '📌 Soru 3 — Bilimsel Cevap ve Mimari Değerlendirme',
+        rq3_f1: '<strong class="text-white">Evet — Yüksek Ayırt Edicilik ve Milisaniye Düzeyinde Hız:</strong> Anlık lokasyon, zaman ve meteoroloji verileriyle eğitilen modeller, kaza henüz gerçekleşmeden ağır kaza riskini <strong class="text-emerald-300">0.8379 ROC-AUC</strong> ve <strong class="text-white">&lt; 5 ms</strong> çıkarım süresiyle gerçek zamanlı olarak tahmin edebilmektedir.',
+        rq3_f2: '<strong class="text-white">Neden Tablosal ML (LightGBM), Derin Öğrenmeden (MLP/TabNet) Daha Verimlidir?</strong> Yapısal/tablosal (tabular) sensör verilerinde gradyan artırımlı karar ağaçları (LightGBM), derin sinir ağı mimarilerine göre daha yüksek F1 skoru (<code class="text-emerald-300">0.6052</code> vs <code class="text-slate-300">0.5810</code>) üretmiş hem de GPU gerektirmeden 10 kat daha düşük gecikme ve <strong class="text-white">TreeSHAP</strong> ile şeffaf açıklanabilirlik sağlamıştır.',
+        rq3_f3: '<strong class="text-white">Doğal Sınır (Aleatoric Uncertainty):</strong> Sürücü refleksi, anlık hız ihlali, alkol/dikkat dağınıklığı ve araç bakım durumu gibi mikro değişkenler dış sensör verilerinde bulunmadığından modeller %100 kesinlik yerine <strong class="text-blue-300">olasılıksal erken uyarı ve akıllı trafik yönlendirme</strong> amacıyla konumlandırılmıştır.',
+        m_k1_t: 'ROC-AUC Skoru', m_k1_s: '+0.3379 vs Rastgele',
+        m_k2_t: 'Optimal F1 Eşiği', m_k2_s: '%80.19 Doğruluk',
+        m_k3_t: 'Kaza Öncesi Öznitelik', m_k3_v: '14 Özellik', m_k3_s: 'Sıfır Veri Sızıntısı',
+        m_k4_t: 'İşlenen Veri Hacmi', m_k4_v: '7.72M Satır', m_k4_s: '49 ABD Eyaleti',
+        m_c1_t: '1. Veri Madenciliği ve Sızıntı Önleme (CRISP-DM)',
+        m_c1_p1: '<strong class="text-white">Veri Sızıntısı (Data Leakage) Önleme:</strong> Kaza sonrası oluşan <code class="text-blue-400">End_Time</code>, <code class="text-blue-400">End_Lat</code>, <code class="text-blue-400">Description</code> ve yol kapanma süresi sütunları çıkarılarak yalnızca kaza öncesi bilinen 14 özellik kullanılmıştır.',
+        m_c1_p2: '<strong class="text-white">Sınıf Dengesizliği Yönetimi:</strong> Yüksek şiddetli kazalar (~%18) için sentetik çoğaltma yerine <strong class="text-white">sınıf ağırlıklı LightGBM</strong> eğitilmiş ve Precision-Recall F1 optimizasyonu (<code class="text-emerald-400">0.6052</code>) uygulanmıştır.',
+        m_c1_b_t: 'Analitik Not: 2020 Sonrası Veri Toplama Yanlılığı',
+        m_c1_b_p: '2020 ortasından itibaren TomTom/HERE trafik akışlarının veri setine eklenmesiyle hafif şiddetli (Severity 2) olaylar daha sık kaydedilmiş, toplam kayıt sayısı artarken ortalama şiddet endeksi ~2.45\'ten ~2.05\'e gerilemiştir.',
+        m_c2_t: '2. LightGBM Global Öznitelik Önemi'
+      },
+      EN: {
+        page_title: 'KazaRisk AI — Smart City Traffic Risk & Spatial Analytics Platform',
+        hdr_sub: 'Pre-Crash Risk Prediction & 7.72M-Record Spatial Analytics Platform',
+        tab_sim: '🔮 Simulation & Batch',
+        tab_analytics: '📊 Regional Analytics',
+        tab_research: '🔬 Research',
+        tab_methodology: '📈 Model & Methodology',
+        btn_random: '🎲 Generate Realistic Scenario',
+        lbl_params: '⚙️ Environmental, Temporal & Road Parameters',
+        lbl_thresh: 'Decision Threshold:',
+        f_lat: 'Latitude',
+        f_lon: 'Longitude',
+        f_hour: 'Hour (0 - 23)',
+        f_month: 'Month (1 - 12)',
+        f_day: 'Day of Week (0=Mon)',
+        day_0: 'Monday (0)', day_1: 'Tuesday (1)', day_2: 'Wednesday (2)', day_3: 'Thursday (3)',
+        day_4: 'Friday (4)', day_5: 'Saturday (5)', day_6: 'Sunday (6)',
+        f_temp: 'Temperature (°F)',
+        f_hum: 'Humidity (%)',
+        f_pres: 'Pressure (inHg)',
+        f_wind: 'Wind Speed (mph)',
+        f_infra: 'Infrastructure Density (0-10)',
+        f_junc: 'Junction',
+        opt_yes: 'Yes (1)', opt_no: 'No (0)',
+        f_sig_ped: 'Traffic Signal / Crossing',
+        sig_0: 'Signal: 0', sig_1: 'Signal: 1', ped_0: 'Cross: 0', ped_1: 'Cross: 1',
+        map_pick_hint: '🗺️ Pick Location on Map (Clicking updates latitude & longitude automatically)',
+        lbl_live_score: '🎯 Live Risk Score & SHAP',
+        lbl_calc_prob: 'Predicted Severe Crash Probability',
+        lbl_shap_title: 'Real-Time SHAP Feature Contributions',
+        btn_recalc: 'Recalculate Risk Probability',
+        batch_title: '📂 Batch Risk Scoring (Multi-Scenario CSV Scoring)',
+        batch_sub: 'Download the 14-feature template, add your own scenarios, and score them in one click.',
+        batch_dl_tpl: '📥 Download Sample CSV Template',
+        batch_ul_csv: '📤 Upload & Score CSV',
+        batch_dl_res: '💾 Download Results (.csv)',
+        batch_empty: 'No file uploaded yet.',
+        flt_year_lbl: 'Year Filter:', flt_all_years: 'All Years',
+        flt_state_lbl: 'State:', flt_all_states: 'All US (49 States)',
+        btn_exec_rep: '📄 Download Executive Report (.md)',
+        kpi_tot_lbl: 'Total Accidents (Filtered)',
+        kpi_cit_lbl: 'Affected Cities',
+        kpi_sev_lbl: 'Weighted Mean Severity (1-4)',
+        an_map_title: '🗺️ Interactive Crash Density Map (Click a city for breakdown)',
+        an_top15_title: '🏆 Top 15 Cities by Accident Volume',
+        th_city: 'City', th_acc: 'Accidents', th_sev: 'Severity',
+        btn_close: '✕ Close',
+        cmp_title: '⚖️ City vs. City Comparison',
+        hm_title: '⏰ Accident Density by Day of Week & Hour (Heatmap)',
+        hm_sub: 'Weekday morning (07:00–09:00) and evening (16:00–18:00) commuter rush-hour peaks.',
+        rq_badge: 'Empirical Data Mining & Visual Analytics Report',
+        rq_main_title: '🔬 Research Questions & Visual Analytics Findings',
+        rq_main_sub: 'Empirical investigation of 3 core research questions on the US Accidents dataset (7.72M records, 49 states) and class-weighted LightGBM.',
+        rq_nav1: 'Q1: Weather, Time & Infra',
+        rq_nav2: 'Q2: Spatial Hotspots',
+        rq_nav3: 'Q3: ML vs. DL Prediction',
+        rq1_tag: 'Research Question 1',
+        rq1_q: '“How do weather conditions, time of day, and road infrastructure features affect traffic accident severity (minor, moderate, severe)?”',
+        rq1_1a_t: '1A. Accident Share (%) and Mean Severity (1–4) by Weather Condition',
+        rq1_1a_s: 'Clear weather accounts for the highest volume, whereas snow/ice and fog elevate mean crash severity.',
+        rq1_1b_t: '1B. Hourly Accident Volume vs. Predicted Severe Crash Probability (%)',
+        rq1_1b_s: 'Commuter rush hours (08:00 & 17:00) drive total volume, while late-night hours (00:00–04:00) peak in severe crash risk.',
+        rq1_1c_t: '1C. Controlled Sensitivity Analysis of Road Infrastructure (Ceteris Paribus)',
+        rq1_1c_s: 'Impact of road control elements on severe crash probability (%) when all other variables remain constant.',
+        rq1_f_title: '📌 Q1 — Key Empirical Findings',
+        rq1_f1: '<strong class="text-white">1. Weather Conditions (Volume vs. Severity Paradox):</strong> Most crashes occur in <strong class="text-white">Clear / Cloudy</strong> weather due to higher traffic exposure; however, <strong class="text-amber-300">Snow/Ice, Fog, and Heavy Rain</strong> reduce visibility and friction, driving up mean severity.',
+        rq1_f2: '<strong class="text-white">2. Time of Day (Temporal Shift):</strong> Daytime rush hours (07:00–09:00 and 16:00–18:00) concentrate low-speed bumper-to-bumper (<code class="text-blue-300">Severity 2</code>) collisions, while <strong class="text-rose-300">00:00–04:00</strong> exhibits peak severe crash probability (<code class="text-rose-300">Severity 3–4</code>) due to higher speeds and fatigue.',
+        rq1_f3: '<strong class="text-white">3. Road Infrastructure:</strong> Signalized intersections and pedestrian crossings calm traffic speed and keep crashes moderate, whereas unsignalized <strong class="text-white">highways and arterial junctions</strong> carry higher kinetic energy and severity risk.',
+        rq2_tag: 'Research Question 2',
+        rq2_q: '“Where are the systematic accident ‘hotspots’ located on the city map, and what are the common characteristics of these zones?”',
+        rq2_k1: 'Total Analyzed Cities', rq2_k2: 'Top 10 Hotspot Share', rq2_k3: 'Top 25 Hotspot Share', rq2_k4: 'Top 50 Hotspot Share',
+        rq2_2a_t: '2A. Top 12 Critical Hotspot Hubs & Cumulative Accident Share (Pareto)',
+        rq2_2a_s: 'Demonstrates strong spatial concentration across major metropolitan highway hubs rather than uniform distribution.',
+        rq2_2b_t: '2B. Hotspot Typology: Crash Volume vs. Mean Severity Scatter (Top 80 Cities)',
+        rq2_2b_s: 'Distinguishes urban congestion hubs (high volume / moderate severity) from high-speed transit hubs (high severity).',
+        rq2_th1: 'Hotspot Area', rq2_th2: 'Total Crashes', rq2_th3: 'National Share', rq2_th4: 'Mean Sev.', rq2_th5: 'Dominant Weather',
+        rq2_f_title: '📌 Q2 — 4 Common Structural Traits of Hotspots',
+        rq2_f1: '<strong class="text-white">1. Major Interstate Highway Interchanges:</strong> Multi-lane arterial junctions such as I-95 (Miami), I-5 / I-405 (Los Angeles), I-10 / I-45 (Houston), and I-77 / I-85 (Charlotte) form primary hotspots.',
+        rq2_f2: '<strong class="text-white">2. High Suburban-to-Core Commuter Flow:</strong> Daily commuter corridors funneling suburban traffic into downtown cores create systematic lane-merging bottlenecks.',
+        rq2_f3: '<strong class="text-white">3. Dense Entrance/Exit Ramps & Junctions:</strong> Closely spaced ramps and intersections trigger abrupt lane changes and tailgating collisions.',
+        rq2_f4: '<strong class="text-white">4. Climate & Intelligent Telemetry Coverage:</strong> Sudden convective rainstorms along Southern/Eastern corridors combined with dense DOT/TomTom sensor networks amplify recorded volume.',
+        rq3_tag: 'Research Question 3',
+        rq3_q: '“Can machine learning and deep learning models accurately predict the severity of a potential accident in real time based on live conditions (weather, time, location)?”',
+        rq3_bench_btn: '⚡ Run Live Server Latency Benchmark',
+        rq3_b1_t: 'Live Model Inference Latency', rq3_b1_s: 'Well below real-time API threshold (< 50 ms)',
+        rq3_b2_t: 'Live TreeSHAP Explanation Time', rq3_b2_s: 'Instant feature attribution across 14 inputs',
+        rq3_b3_t: 'Production Model Generalization', rq3_b3_s: '80.19% Accuracy • 0.6052 Optimal F1',
+        rq3_3a_t: '3A. Machine Learning vs. Deep Learning Performance Benchmark',
+        rq3_3a_s: 'ROC-AUC and minority-class F1-Score comparison on 7.72M tabular accident records.',
+        rq3_3b_t: '3B. Class Imbalance Management: Precision – Recall – F1 Threshold Curve',
+        rq3_3b_s: 'Threshold 0.6052 balances false alarms against missed severe crashes.',
+        rq3_f_title: '📌 Q3 — Scientific Answer & Architectural Assessment',
+        rq3_f1: '<strong class="text-white">Yes — High Discriminative Power & Sub-5ms Latency:</strong> Trained on pre-crash location, temporal, and weather features, the model predicts severe crash risk before impact with <strong class="text-emerald-300">0.8379 ROC-AUC</strong> and <strong class="text-white">&lt; 5 ms</strong> inference time.',
+        rq3_f2: '<strong class="text-white">Why Tabular ML (LightGBM) Outperforms Deep Learning (MLP/TabNet):</strong> On structured sensor tables, gradient-boosted decision trees achieve a higher F1-score (<code class="text-emerald-300">0.6052</code> vs <code class="text-slate-300">0.5810</code>) without GPU overhead while providing exact <strong class="text-white">TreeSHAP</strong> explanations.',
+        rq3_f3: '<strong class="text-white">Aleatoric Uncertainty Bound:</strong> Because unobservable micro-factors (driver reaction, speeding, distraction, vehicle condition) are absent from external sensors, the system serves as a <strong class="text-blue-300">probabilistic early-warning and smart routing tool</strong> rather than a deterministic oracle.',
+        m_k1_t: 'ROC-AUC Score', m_k1_s: '+0.3379 vs Random',
+        m_k2_t: 'Optimal F1 Threshold', m_k2_s: '80.19% Accuracy',
+        m_k3_t: 'Pre-Crash Features', m_k3_v: '14 Features', m_k3_s: 'Zero Data Leakage',
+        m_k4_t: 'Processed Volume', m_k4_v: '7.72M Rows', m_k4_s: '49 US States',
+        m_c1_t: '1. Data Mining & Leakage Prevention (CRISP-DM)',
+        m_c1_p1: '<strong class="text-white">Data Leakage Prevention:</strong> Post-accident fields (<code class="text-blue-400">End_Time</code>, <code class="text-blue-400">End_Lat</code>, <code class="text-blue-400">Description</code>, road closure duration) were excluded so only 14 pre-crash features remain.',
+        m_c1_p2: '<strong class="text-white">Class Imbalance Handling:</strong> Instead of synthetic oversampling on the ~18% severe class, a <strong class="text-white">class-weighted LightGBM</strong> model was trained with Precision-Recall F1 optimization (<code class="text-emerald-400">0.6052</code>).',
+        m_c1_b_t: 'Analytical Note: Post-2020 Data Collection Shift',
+        m_c1_b_p: 'Following the mid-2020 integration of TomTom/HERE traffic feeds, minor events (Severity 2) were captured at higher coverage, increasing total volume while shifting mean severity from ~2.45 to ~2.05.',
+        m_c2_t: '2. LightGBM Global Feature Importance'
+      }
+    };
+
+    const FEAT_LABELS_MAP = {
+      TR: {
+        Boylam: 'Boylam (Konum)', Enlem: 'Enlem (Konum)', Basinc: 'Atmosfer Basıncı',
+        Trafik_Isigi: 'Trafik Işığı', Ruzgar_Hizi: 'Rüzgar Hızı', Altyapi_Yogunlugu: 'Altyapı Yoğunluğu',
+        Yaya_Gecidi: 'Yaya Geçidi', Kavsak: 'Kavşak Geometrisi', Saat: 'Günün Saati',
+        Sicaklik: 'Hava Sıcaklığı', Nem_Orani: 'Nem Oranı', Haftanin_Gunu: 'Haftanın Günü',
+        Ay: 'Yılın Ayı', Hafta_Sonu: 'Hafta Sonu'
+      },
+      EN: {
+        Boylam: 'Longitude (Location)', Enlem: 'Latitude (Location)', Basinc: 'Atmospheric Pressure',
+        Trafik_Isigi: 'Traffic Signal', Ruzgar_Hizi: 'Wind Speed', Altyapi_Yogunlugu: 'Infrastructure Density',
+        Yaya_Gecidi: 'Pedestrian Crossing', Kavsak: 'Junction Geometry', Saat: 'Hour of Day',
+        Sicaklik: 'Air Temperature', Nem_Orani: 'Humidity', Haftanin_Gunu: 'Day of Week',
+        Ay: 'Month of Year', Hafta_Sonu: 'Weekend Flag'
+      }
+    };
+
+    const WEATHER_LABELS_MAP = {
+      TR: { clear: 'Açık / Güneşli', cloudy: 'Bulutlu / Kapalı', rain: 'Yağmurlu', fog: 'Sisli / Düşük Görüş', snow: 'Kar / Buzlanma', storm: 'Fırtına' },
+      EN: { clear: 'Clear / Fair', cloudy: 'Cloudy / Overcast', rain: 'Rain', fog: 'Fog / Low Visibility', snow: 'Snow / Ice', storm: 'Storm / Hail' }
+    };
+
+    const INFRA_LABELS_MAP = {
+      TR: {
+        highway: 'Otoyol / Kontrolsüz Aks (Kavşak=0, Işık=0)',
+        open_junc: 'Açık Kavşak Bağlantısı (Kavşak=1, Işık=0)',
+        signal_junc: 'Sinyalize Kavşak (Kavşak=1, Işık=1)',
+        urban_ped: 'Yoğun Şehir İçi Yaya Aksı (Işık=1, Yaya=1)'
+      },
+      EN: {
+        highway: 'Unsignalized Highway (Junction=0, Signal=0)',
+        open_junc: 'Open Junction Link (Junction=1, Signal=0)',
+        signal_junc: 'Signalized Junction (Junction=1, Signal=1)',
+        urban_ped: 'Dense Urban Crossing (Signal=1, Cross=1)'
+      }
+    };
+
+    const MODEL_LABELS_MAP = {
+      TR: {
+        logreg: 'Lojistik Regresyon (Baseline)',
+        rf: 'Random Forest (200 Ağaç)',
+        dl: 'Derin Öğrenme (TabNet / MLP)',
+        xgb: 'XGBoost (Sınıf Ağırlıklı)',
+        lgbm: 'LightGBM (Üretim Modeli)'
+      },
+      EN: {
+        logreg: 'Logistic Regression (Baseline)',
+        rf: 'Random Forest (200 Trees)',
+        dl: 'Deep Learning (TabNet / MLP)',
+        xgb: 'XGBoost (Class-Weighted)',
+        lgbm: 'LightGBM (Production Model)'
+      }
     };
 
     const CITIES_PRESET = [
@@ -1071,17 +1287,62 @@ HTML_PAGE = """<!DOCTYPE html>
       { name: 'Seattle, WA', lat: 47.6062, lon: -122.3321 }
     ];
 
+    let scenarioMode = 'default';
+    let scenarioMeta = { city: 'Los Angeles, CA', lat: 34.0522, lon: -118.2437, ay: 10, saat: 17, sicaklik: 68.0 };
+
+    function renderScenarioBanner() {
+      const box = document.getElementById('sim-scenario-info');
+      if (scenarioMode === 'default') {
+        box.innerHTML = currentLang === 'TR'
+          ? '📍 Varsayılan Senaryo: <strong class="text-white">Los Angeles, CA</strong> (Cuma 17:00) — Haritaya tıklayarak veya parametreleri değiştirerek canlı risk skorunu test edin.'
+          : '📍 Default Scenario: <strong class="text-white">Los Angeles, CA</strong> (Friday 17:00) — Click the map or adjust parameters to test live risk scores.';
+      } else if (scenarioMode === 'map') {
+        box.innerHTML = currentLang === 'TR'
+          ? `📍 Haritadan Seçilen Konum: <strong class="text-white">Enlem ${scenarioMeta.lat}, Boylam ${scenarioMeta.lon}</strong>`
+          : `📍 Map Selected Location: <strong class="text-white">Lat ${scenarioMeta.lat}, Lon ${scenarioMeta.lon}</strong>`;
+      } else {
+        box.innerHTML = currentLang === 'TR'
+          ? `🎲 Üretilen Senaryo: <strong class="text-white">${scenarioMeta.city}</strong> | Ay ${scenarioMeta.ay}, Saat ${String(scenarioMeta.saat).padStart(2,'0')}:00 | ${scenarioMeta.sicaklik}°F`
+          : `🎲 Generated Scenario: <strong class="text-white">${scenarioMeta.city}</strong> | Month ${scenarioMeta.ay}, Hour ${String(scenarioMeta.saat).padStart(2,'0')}:00 | ${scenarioMeta.sicaklik}°F`;
+      }
+    }
+
+    function applyLanguage() {
+      const dict = I18N[currentLang];
+      document.documentElement.lang = currentLang.toLowerCase();
+      document.title = dict.page_title;
+      document.getElementById('btn-lang').textContent = currentLang === 'TR' ? '🌍 EN' : '🌍 TR';
+
+      document.querySelectorAll('[data-i18n]').forEach(el => {
+        const key = el.getAttribute('data-i18n');
+        if (dict[key]) el.textContent = dict[key];
+      });
+
+      document.querySelectorAll('[data-i18n-html]').forEach(el => {
+        const key = el.getAttribute('data-i18n-html');
+        if (dict[key]) el.innerHTML = dict[key];
+      });
+
+      renderScenarioBanner();
+      runPrediction();
+
+      if (analyticsLoaded && lastAnalyticsData) {
+        renderHeatmap(lastAnalyticsData.heatmap);
+        loadCityCompare();
+      }
+      if (researchLoaded) {
+        loadResearch();
+      }
+      if (fiChart) {
+        fiChart.destroy();
+        fiChart = null;
+        renderMethodologyChart();
+      }
+    }
+
     function toggleLang() {
       currentLang = currentLang === 'TR' ? 'EN' : 'TR';
-      document.getElementById('btn-lang').textContent = currentLang === 'TR' ? '🌍 EN' : '🌍 TR';
-      document.getElementById('hdr-sub').textContent = currentLang === 'TR'
-        ? 'Kaza Öncesi Risk Tahmini ve 7.72M Kayıtlı Mekânsal Analiz Platformu'
-        : 'Pre-Crash Risk Prediction & 7.72M-Record Spatial Analytics Platform';
-      document.getElementById('tab-sim').textContent = currentLang === 'TR' ? '🔮 Simülasyon & Toplu Tahmin' : '🔮 Simulation & Batch';
-      document.getElementById('tab-analytics').textContent = currentLang === 'TR' ? '📊 Bölgesel Veri Analizi' : '📊 Regional Analytics';
-      document.getElementById('tab-research').textContent = currentLang === 'TR' ? '🔬 Araştırma' : '🔬 Research';
-      document.getElementById('tab-methodology').textContent = currentLang === 'TR' ? '📈 Model & Metodoloji' : '📈 Model & Methodology';
-      runPrediction();
+      applyLanguage();
     }
 
     function switchTab(tab) {
@@ -1123,8 +1384,9 @@ HTML_PAGE = """<!DOCTYPE html>
         document.getElementById('in-enlem').value = lat;
         document.getElementById('in-boylam').value = lon;
         simMarker.setLatLng([lat, lon]);
-        document.getElementById('sim-scenario-info').innerHTML =
-          `📍 Haritadan Seçilen Konum: <strong class="text-white">Enlem ${lat}, Boylam ${lon}</strong>`;
+        scenarioMode = 'map';
+        scenarioMeta = { ...scenarioMeta, lat, lon };
+        renderScenarioBanner();
         runPrediction();
       });
     }
@@ -1170,8 +1432,9 @@ HTML_PAGE = """<!DOCTYPE html>
       document.getElementById('in-altyapi').value = altyapi;
 
       syncMarkerFromInput();
-      document.getElementById('sim-scenario-info').innerHTML =
-        `🎲 Üretilen Senaryo: <strong class="text-white">${city.name}</strong> | Ay ${ay}, Saat ${String(saat).padStart(2,'0')}:00 | ${sicaklik}°F`;
+      scenarioMode = 'random';
+      scenarioMeta = { city: city.name, lat, lon, ay, saat, sicaklik };
+      renderScenarioBanner();
       runPrediction();
     }
 
@@ -1204,8 +1467,9 @@ HTML_PAGE = """<!DOCTYPE html>
 
         const pct = data.probability_pct;
         const diff = (pct - data.threshold * 100).toFixed(2);
+        const diffPrefix = currentLang === 'TR' ? 'Eşik Farkı:' : 'Threshold Delta:';
         document.getElementById('sim-score').textContent = `${pct.toFixed(2)}%`;
-        document.getElementById('sim-diff').textContent = `Eşik Farkı: ${diff > 0 ? '+' : ''}${diff}%`;
+        document.getElementById('sim-diff').textContent = `${diffPrefix} ${diff > 0 ? '+' : ''}${diff}%`;
 
         const badge = document.getElementById('sim-badge');
         const bar = document.getElementById('sim-bar');
@@ -1222,10 +1486,11 @@ HTML_PAGE = """<!DOCTYPE html>
         }
 
         const shapBox = document.getElementById('sim-shap');
+        const featDict = FEAT_LABELS_MAP[currentLang];
         if (data.shap && data.shap.length) {
           shapBox.innerHTML = data.shap.map(item => {
             const up = item.shap > 0;
-            const label = FEAT_LABELS[item.feature] || item.feature;
+            const label = featDict[item.feature] || item.feature;
             return `
               <div class="flex items-center justify-between p-2.5 rounded-lg bg-slate-900/80 border border-slate-800">
                 <div>
@@ -1239,7 +1504,7 @@ HTML_PAGE = """<!DOCTYPE html>
             `;
           }).join('');
         } else {
-          shapBox.innerHTML = '<div class="text-slate-500">SHAP katkısı hesaplanamadı.</div>';
+          shapBox.innerHTML = `<div class="text-slate-500">${currentLang === 'TR' ? 'SHAP katkısı hesaplanamadı.' : 'SHAP attribution unavailable.'}</div>`;
         }
       } catch (err) {
         console.error(err);
@@ -1253,19 +1518,20 @@ HTML_PAGE = """<!DOCTYPE html>
       const formData = new FormData();
       formData.append('file', fileInput.files[0]);
 
-      document.getElementById('batch-status').textContent = 'Dosya işleniyor...';
+      document.getElementById('batch-status').textContent = currentLang === 'TR' ? 'Dosya işleniyor...' : 'Processing file...';
       const res = await fetch(`/api/predict-batch?threshold=${th}`, { method: 'POST', body: formData });
       const data = await res.json();
 
       if (!res.ok) {
-        document.getElementById('batch-status').innerHTML = `<span class="text-rose-400">Hata: ${data.detail}</span>`;
+        document.getElementById('batch-status').innerHTML = `<span class="text-rose-400">${currentLang === 'TR' ? 'Hata' : 'Error'}: ${data.detail}</span>`;
         return;
       }
 
       lastBatchCsv = data.csv_content;
       document.getElementById('btn-download-batch').classList.remove('hidden');
-      document.getElementById('batch-status').innerHTML =
-        `<span class="text-emerald-400 font-semibold">✅ ${data.count} senaryo skorlandı (${data.high_risk_count} Yüksek Risk tespit edildi).</span>`;
+      document.getElementById('batch-status').innerHTML = currentLang === 'TR'
+        ? `<span class="text-emerald-400 font-semibold">✅ ${data.count} senaryo skorlandı (${data.high_risk_count} Yüksek Risk tespit edildi).</span>`
+        : `<span class="text-emerald-400 font-semibold">✅ ${data.count} scenarios scored (${data.high_risk_count} High Risk detected).</span>`;
 
       if (data.rows.length) {
         const cols = Object.keys(data.rows[0]);
@@ -1282,7 +1548,7 @@ HTML_PAGE = """<!DOCTYPE html>
       const blob = new Blob([lastBatchCsv], { type: 'text/csv;charset=utf-8;' });
       const a = document.createElement('a');
       a.href = URL.createObjectURL(blob);
-      a.download = 'toplu_risk_tahmin_sonuclari.csv';
+      a.download = currentLang === 'TR' ? 'toplu_risk_tahmin_sonuclari.csv' : 'batch_risk_predictions.csv';
       a.click();
     }
 
@@ -1304,8 +1570,9 @@ HTML_PAGE = """<!DOCTYPE html>
       lastAnalyticsData = data;
       analyticsLoaded = true;
 
-      document.getElementById('kpi-total').textContent = data.toplam_kaza.toLocaleString('tr-TR');
-      document.getElementById('kpi-cities').textContent = data.sehir_sayisi.toLocaleString('tr-TR');
+      const locale = currentLang === 'TR' ? 'tr-TR' : 'en-US';
+      document.getElementById('kpi-total').textContent = data.toplam_kaza.toLocaleString(locale);
+      document.getElementById('kpi-cities').textContent = data.sehir_sayisi.toLocaleString(locale);
       document.getElementById('kpi-sev').textContent = `${data.ort_siddet} / 4.00`;
 
       analyticsLayer.clearLayers();
@@ -1316,7 +1583,10 @@ HTML_PAGE = """<!DOCTYPE html>
           const m = L.circleMarker([p.Enlem, p.Boylam], {
             radius: r, color: color, fillColor: color, fillOpacity: 0.5, weight: 1
           });
-          m.bindPopup(`<b>${p.Sehir_Eyalet}</b><br>Kaza: ${p.Toplam_Kaza.toLocaleString('tr-TR')}<br>Ort. Şiddet: ${p.Ort_Siddet}`);
+          const popTxt = currentLang === 'TR'
+            ? `<b>${p.Sehir_Eyalet}</b><br>Kaza: ${p.Toplam_Kaza.toLocaleString('tr-TR')}<br>Ort. Şiddet: ${p.Ort_Siddet}`
+            : `<b>${p.Sehir_Eyalet}</b><br>Accidents: ${p.Toplam_Kaza.toLocaleString('en-US')}<br>Mean Severity: ${p.Ort_Siddet}`;
+          m.bindPopup(popTxt);
           m.on('click', () => inspectCity(p.Sehir_Eyalet));
           m.addTo(analyticsLayer);
         }
@@ -1325,7 +1595,7 @@ HTML_PAGE = """<!DOCTYPE html>
       document.getElementById('top-cities-body').innerHTML = data.top_sehirler.map(c => `
         <tr onclick="inspectCity('${c.Sehir_Eyalet}')" class="hover:bg-slate-800/70 cursor-pointer">
           <td class="py-2 text-slate-200 font-medium">${c.Sehir_Eyalet}</td>
-          <td class="py-2 text-right text-blue-400 font-mono">${c.Toplam_Kaza.toLocaleString('tr-TR')}</td>
+          <td class="py-2 text-right text-blue-400 font-mono">${c.Toplam_Kaza.toLocaleString(locale)}</td>
           <td class="py-2 text-right text-slate-400">${c.Ort_Siddet}</td>
         </tr>
       `).join('');
@@ -1352,14 +1622,20 @@ HTML_PAGE = """<!DOCTYPE html>
 
       const box = document.getElementById('city-detail-box');
       box.classList.remove('hidden');
-      document.getElementById('city-detail-title').textContent = `🏙️ Detaylı Bölgesel İnceleme: ${cityName}`;
+      document.getElementById('city-detail-title').textContent = currentLang === 'TR'
+        ? `🏙️ Detaylı Bölgesel İnceleme: ${cityName}`
+        : `🏙️ Detailed Regional Breakdown: ${cityName}`;
 
       if (cityTrendChart) cityTrendChart.destroy();
       cityTrendChart = new Chart(document.getElementById('city-trend-chart'), {
         type: 'bar',
         data: {
           labels: data.trend.map(x => x.Yil),
-          datasets: [{ label: 'Yıllık Kaza Sayısı', data: data.trend.map(x => x.Kaza_Sayisi), backgroundColor: '#3b82f6' }]
+          datasets: [{
+            label: currentLang === 'TR' ? 'Yıllık Kaza Sayısı' : 'Annual Accident Count',
+            data: data.trend.map(x => x.Kaza_Sayisi),
+            backgroundColor: '#3b82f6'
+          }]
         },
         options: { plugins: { legend: { labels: { color: '#cbd5e1' } } }, scales: { x: { ticks: { color: '#94a3b8' } }, y: { ticks: { color: '#94a3b8' } } } }
       });
@@ -1385,10 +1661,12 @@ HTML_PAGE = """<!DOCTYPE html>
       const res = await fetch(`/api/compare?city1=${encodeURIComponent(c1)}&city2=${encodeURIComponent(c2)}`);
       const data = await res.json();
 
+      const locale = currentLang === 'TR' ? 'tr-TR' : 'en-US';
+      const suffix = currentLang === 'TR' ? 'Kaza' : 'Crashes';
       document.getElementById('cmp-lbl1').textContent = c1;
       document.getElementById('cmp-lbl2').textContent = c2;
-      document.getElementById('cmp-kpi1').textContent = `${data.c1_total.toLocaleString('tr-TR')} Kaza`;
-      document.getElementById('cmp-kpi2').textContent = `${data.c2_total.toLocaleString('tr-TR')} Kaza`;
+      document.getElementById('cmp-kpi1').textContent = `${data.c1_total.toLocaleString(locale)} ${suffix}`;
+      document.getElementById('cmp-kpi2').textContent = `${data.c2_total.toLocaleString(locale)} ${suffix}`;
 
       if (cmpChart) cmpChart.destroy();
       cmpChart = new Chart(document.getElementById('cmp-chart'), {
@@ -1407,10 +1685,14 @@ HTML_PAGE = """<!DOCTYPE html>
     function renderHeatmap(matrix) {
       const wrap = document.getElementById('heatmap-grid');
       if (!matrix || !matrix.length) {
-        wrap.innerHTML = '<div class="text-xs text-slate-500">Zaman yoğunluk verisi bulunamadı.</div>';
+        wrap.innerHTML = `<div class="text-xs text-slate-500">${currentLang === 'TR' ? 'Zaman yoğunluk verisi bulunamadı.' : 'Temporal density data unavailable.'}</div>`;
         return;
       }
-      const days = ['Pzt', 'Sal', 'Çar', 'Per', 'Cum', 'Cmt', 'Paz'];
+      const days = currentLang === 'TR'
+        ? ['Pzt', 'Sal', 'Çar', 'Per', 'Cum', 'Cmt', 'Paz']
+        : ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+      const locale = currentLang === 'TR' ? 'tr-TR' : 'en-US';
+      const unit = currentLang === 'TR' ? 'kaza' : 'crashes';
       const maxVal = Math.max(...matrix.flat(), 1);
       let html = '<table class="w-full text-[10px] border-collapse"><thead><tr><th class="p-1 text-slate-400"></th>';
       for (let h = 0; h < 24; h++) html += `<th class="p-0.5 text-slate-500 font-normal">${h}</th>`;
@@ -1420,7 +1702,7 @@ HTML_PAGE = """<!DOCTYPE html>
         html += `<tr><td class="pr-1.5 font-semibold text-slate-300">${days[dIdx]}</td>`;
         row.forEach(val => {
           const alpha = Math.max(0.08, val / maxVal);
-          html += `<td title="${days[dIdx]} - ${val.toLocaleString('tr-TR')} kaza" style="background-color: rgba(239, 68, 68, ${alpha.toFixed(2)});" class="h-6 border border-slate-900"></td>`;
+          html += `<td title="${days[dIdx]} - ${val.toLocaleString(locale)} ${unit}" style="background-color: rgba(239, 68, 68, ${alpha.toFixed(2)});" class="h-6 border border-slate-900"></td>`;
         });
         html += '</tr>';
       });
@@ -1430,11 +1712,14 @@ HTML_PAGE = """<!DOCTYPE html>
 
     function downloadExecutiveReport() {
       if (!lastAnalyticsData) return;
-      const md = `# Trafik Kazaları Analiz Raporu\n- **Toplam Kaza:** ${lastAnalyticsData.toplam_kaza.toLocaleString('tr-TR')}\n- **Aktif Şehir Sayısı:** ${lastAnalyticsData.sehir_sayisi}\n- **Ortalama Şiddet:** ${lastAnalyticsData.ort_siddet} / 4.00\n`;
+      const locale = currentLang === 'TR' ? 'tr-TR' : 'en-US';
+      const md = currentLang === 'TR'
+        ? `# Trafik Kazaları Analiz Raporu\n- **Toplam Kaza:** ${lastAnalyticsData.toplam_kaza.toLocaleString(locale)}\n- **Aktif Şehir Sayısı:** ${lastAnalyticsData.sehir_sayisi}\n- **Ortalama Şiddet:** ${lastAnalyticsData.ort_siddet} / 4.00\n`
+        : `# Traffic Accidents Executive Report\n- **Total Accidents:** ${lastAnalyticsData.toplam_kaza.toLocaleString(locale)}\n- **Active Cities:** ${lastAnalyticsData.sehir_sayisi}\n- **Mean Severity:** ${lastAnalyticsData.ort_siddet} / 4.00\n`;
       const blob = new Blob([md], { type: 'text/markdown;charset=utf-8;' });
       const a = document.createElement('a');
       a.href = URL.createObjectURL(blob);
-      a.download = 'trafik_analiz_raporu.md';
+      a.download = currentLang === 'TR' ? 'trafik_analiz_raporu.md' : 'traffic_executive_report.md';
       a.click();
     }
 
@@ -1443,24 +1728,26 @@ HTML_PAGE = """<!DOCTYPE html>
       const res = await fetch('/api/research');
       const data = await res.json();
       researchLoaded = true;
+      const locale = currentLang === 'TR' ? 'tr-TR' : 'en-US';
 
       // 1A. Hava Durumu Hacim vs Şiddet
       if (rqCharts.weather) rqCharts.weather.destroy();
       const wList = data.q1.weather || [];
+      const wDict = WEATHER_LABELS_MAP[currentLang];
       rqCharts.weather = new Chart(document.getElementById('rq1-weather-chart'), {
         data: {
-          labels: wList.map(x => x.Hava_Grup),
+          labels: wList.map(x => wDict[x.Hava_Grup] || x.Hava_Grup),
           datasets: [
             {
               type: 'bar',
-              label: 'Kaza Payı (%)',
+              label: currentLang === 'TR' ? 'Kaza Payı (%)' : 'Crash Share (%)',
               data: wList.map(x => x.Oran_Pct),
               backgroundColor: 'rgba(59, 130, 246, 0.75)',
               yAxisID: 'y'
             },
             {
               type: 'line',
-              label: 'Ortalama Şiddet (1-4)',
+              label: currentLang === 'TR' ? 'Ortalama Şiddet (1-4)' : 'Mean Severity (1-4)',
               data: wList.map(x => x.Ort_Siddet),
               borderColor: '#f59e0b',
               backgroundColor: '#f59e0b',
@@ -1474,8 +1761,8 @@ HTML_PAGE = """<!DOCTYPE html>
           plugins: { legend: { labels: { color: '#cbd5e1', font: { size: 11 } } } },
           scales: {
             x: { ticks: { color: '#94a3b8', font: { size: 10 } } },
-            y: { position: 'left', ticks: { color: '#93c5fd' }, title: { display: true, text: 'Pay (%)', color: '#93c5fd', font: { size: 10 } } },
-            y1: { position: 'right', min: 1.8, max: 2.6, grid: { drawOnChartArea: false }, ticks: { color: '#fcd34d' }, title: { display: true, text: 'Şiddet (1-4)', color: '#fcd34d', font: { size: 10 } } }
+            y: { position: 'left', ticks: { color: '#93c5fd' }, title: { display: true, text: currentLang === 'TR' ? 'Pay (%)' : 'Share (%)', color: '#93c5fd', font: { size: 10 } } },
+            y1: { position: 'right', min: 1.8, max: 2.6, grid: { drawOnChartArea: false }, ticks: { color: '#fcd34d' }, title: { display: true, text: currentLang === 'TR' ? 'Şiddet (1-4)' : 'Severity (1-4)', color: '#fcd34d', font: { size: 10 } } }
           }
         }
       });
@@ -1488,14 +1775,14 @@ HTML_PAGE = """<!DOCTYPE html>
           datasets: [
             {
               type: 'bar',
-              label: 'Toplam Kaza Hacmi',
+              label: currentLang === 'TR' ? 'Toplam Kaza Hacmi' : 'Total Crash Volume',
               data: data.q1.hourly_volume,
               backgroundColor: 'rgba(99, 102, 241, 0.65)',
               yAxisID: 'y'
             },
             {
               type: 'line',
-              label: 'Ağır Kaza Olasılığı (%)',
+              label: currentLang === 'TR' ? 'Ağır Kaza Olasılığı (%)' : 'Severe Crash Prob. (%)',
               data: data.q1.hourly_model_risk,
               borderColor: '#f43f5e',
               backgroundColor: '#f43f5e',
@@ -1518,12 +1805,13 @@ HTML_PAGE = """<!DOCTYPE html>
       // 1C. Yol Altyapı Senaryoları
       if (rqCharts.infra) rqCharts.infra.destroy();
       const infList = data.q1.infra_scenarios || [];
+      const infDict = INFRA_LABELS_MAP[currentLang];
       rqCharts.infra = new Chart(document.getElementById('rq1-infra-chart'), {
         type: 'bar',
         data: {
-          labels: infList.map(x => x.label),
+          labels: infList.map(x => infDict[x.key] || x.key),
           datasets: [{
-            label: 'Tahmin Edilen Ağır Kaza Olasılığı (%)',
+            label: currentLang === 'TR' ? 'Tahmin Edilen Ağır Kaza Olasılığı (%)' : 'Predicted Severe Crash Prob. (%)',
             data: infList.map(x => x.risk_pct),
             backgroundColor: ['#ef4444', '#f59e0b', '#3b82f6', '#10b981']
           }]
@@ -1532,7 +1820,7 @@ HTML_PAGE = """<!DOCTYPE html>
           indexAxis: 'y',
           plugins: { legend: { display: false } },
           scales: {
-            x: { min: 0, max: 100, ticks: { color: '#94a3b8' }, title: { display: true, text: 'Risk Olasılığı (%)', color: '#94a3b8', font: { size: 10 } } },
+            x: { min: 0, max: 100, ticks: { color: '#94a3b8' }, title: { display: true, text: currentLang === 'TR' ? 'Risk Olasılığı (%)' : 'Risk Probability (%)', color: '#94a3b8', font: { size: 10 } } },
             y: { ticks: { color: '#e2e8f0', font: { size: 11 } } }
           }
         }
@@ -1540,10 +1828,10 @@ HTML_PAGE = """<!DOCTYPE html>
 
       // 2. Pareto & Hotspots
       const pStats = data.q2.pareto || {};
-      document.getElementById('rq2-tot-cities').textContent = (pStats.total_cities || 0).toLocaleString('tr-TR');
-      document.getElementById('rq2-top10').textContent = `%${pStats.top10_share || 0}`;
-      document.getElementById('rq2-top25').textContent = `%${pStats.top25_share || 0}`;
-      document.getElementById('rq2-top50').textContent = `%${pStats.top50_share || 0}`;
+      document.getElementById('rq2-tot-cities').textContent = (pStats.total_cities || 0).toLocaleString(locale);
+      document.getElementById('rq2-top10').textContent = `${pStats.top10_share || 0}%`;
+      document.getElementById('rq2-top25').textContent = `${pStats.top25_share || 0}%`;
+      document.getElementById('rq2-top50').textContent = `${pStats.top50_share || 0}%`;
 
       const hList = data.q2.hotspots || [];
       if (rqCharts.pareto) rqCharts.pareto.destroy();
@@ -1553,14 +1841,14 @@ HTML_PAGE = """<!DOCTYPE html>
           datasets: [
             {
               type: 'bar',
-              label: 'Toplam Kaza',
+              label: currentLang === 'TR' ? 'Toplam Kaza' : 'Total Crashes',
               data: hList.map(x => x.Toplam_Kaza),
               backgroundColor: 'rgba(245, 158, 11, 0.8)',
               yAxisID: 'y'
             },
             {
               type: 'line',
-              label: 'Kümülatif Pay (%)',
+              label: currentLang === 'TR' ? 'Kümülatif Pay (%)' : 'Cumulative Share (%)',
               data: hList.map(x => x.Kumulatif_Pct),
               borderColor: '#38bdf8',
               backgroundColor: '#38bdf8',
@@ -1579,14 +1867,14 @@ HTML_PAGE = """<!DOCTYPE html>
         }
       });
 
-      // 2B. Scatter Plot (Hacim vs Şiddet)
+      // 2B. Scatter Plot
       if (rqCharts.scatter) rqCharts.scatter.destroy();
       const scList = data.q2.scatter || [];
       rqCharts.scatter = new Chart(document.getElementById('rq2-scatter-chart'), {
         type: 'scatter',
         data: {
           datasets: [{
-            label: 'Şehir Hotspot Noktaları',
+            label: currentLang === 'TR' ? 'Şehir Hotspot Noktaları' : 'City Hotspot Points',
             data: scList.map(c => ({ x: c.Toplam_Kaza, y: c.Ort_Siddet, city: c.Sehir_Eyalet })),
             backgroundColor: scList.map(c => c.Ort_Siddet >= 2.35 ? 'rgba(239, 68, 68, 0.8)' : 'rgba(59, 130, 246, 0.75)'),
             pointRadius: 5
@@ -1597,13 +1885,15 @@ HTML_PAGE = """<!DOCTYPE html>
             legend: { display: false },
             tooltip: {
               callbacks: {
-                label: (ctx) => `${ctx.raw.city}: ${ctx.raw.x.toLocaleString('tr-TR')} kaza | Şiddet: ${ctx.raw.y}`
+                label: (ctx) => currentLang === 'TR'
+                  ? `${ctx.raw.city}: ${ctx.raw.x.toLocaleString('tr-TR')} kaza | Şiddet: ${ctx.raw.y}`
+                  : `${ctx.raw.city}: ${ctx.raw.x.toLocaleString('en-US')} crashes | Sev: ${ctx.raw.y}`
               }
             }
           },
           scales: {
-            x: { ticks: { color: '#94a3b8', font: { size: 10 } }, title: { display: true, text: 'Toplam Kaza Hacmi', color: '#94a3b8', font: { size: 10 } } },
-            y: { ticks: { color: '#94a3b8', font: { size: 10 } }, title: { display: true, text: 'Ortalama Şiddet (1-4)', color: '#94a3b8', font: { size: 10 } } }
+            x: { ticks: { color: '#94a3b8', font: { size: 10 } }, title: { display: true, text: currentLang === 'TR' ? 'Toplam Kaza Hacmi' : 'Total Crash Volume', color: '#94a3b8', font: { size: 10 } } },
+            y: { ticks: { color: '#94a3b8', font: { size: 10 } }, title: { display: true, text: currentLang === 'TR' ? 'Ortalama Şiddet (1-4)' : 'Mean Severity (1-4)', color: '#94a3b8', font: { size: 10 } } }
           }
         }
       });
@@ -1611,8 +1901,8 @@ HTML_PAGE = """<!DOCTYPE html>
       document.getElementById('rq2-table-body').innerHTML = hList.map(h => `
         <tr class="hover:bg-slate-800/60">
           <td class="px-3 py-2 font-medium text-white">${h.Sehir_Eyalet}</td>
-          <td class="px-3 py-2 text-right font-mono text-amber-400">${h.Toplam_Kaza.toLocaleString('tr-TR')}</td>
-          <td class="px-3 py-2 text-right text-slate-300">%${h.Pay_Pct}</td>
+          <td class="px-3 py-2 text-right font-mono text-amber-400">${h.Toplam_Kaza.toLocaleString(locale)}</td>
+          <td class="px-3 py-2 text-right text-slate-300">${h.Pay_Pct}%</td>
           <td class="px-3 py-2 text-right text-slate-300">${h.Ort_Siddet}</td>
           <td class="px-3 py-2 text-slate-400">${h.Baskin_Hava}</td>
         </tr>
@@ -1621,14 +1911,15 @@ HTML_PAGE = """<!DOCTYPE html>
       // 3A. Model Karşılaştırma Grafiği
       if (rqCharts.models) rqCharts.models.destroy();
       const mList = data.q3.models || [];
+      const mDict = MODEL_LABELS_MAP[currentLang];
       rqCharts.models = new Chart(document.getElementById('rq3-model-chart'), {
         type: 'bar',
         data: {
-          labels: mList.map(m => m.model),
+          labels: mList.map(m => mDict[m.key] || m.key),
           datasets: [
             { label: 'ROC-AUC (×100)', data: mList.map(m => +(m.roc_auc * 100).toFixed(2)), backgroundColor: '#3b82f6' },
             { label: 'F1-Score (×100)', data: mList.map(m => +(m.f1 * 100).toFixed(2)), backgroundColor: '#10b981' },
-            { label: 'Doğruluk (%)', data: mList.map(m => m.accuracy), backgroundColor: '#f59e0b' }
+            { label: currentLang === 'TR' ? 'Doğruluk (%)' : 'Accuracy (%)', data: mList.map(m => m.accuracy), backgroundColor: '#f59e0b' }
           ]
         },
         options: {
@@ -1648,15 +1939,15 @@ HTML_PAGE = """<!DOCTYPE html>
         data: {
           labels: (tc.thresholds || []).map(x => x.toFixed(2)),
           datasets: [
-            { label: 'Recall (Duyarlılık)', data: tc.recall || [], borderColor: '#38bdf8', tension: 0.3 },
-            { label: 'Precision (Kesinlik)', data: tc.precision || [], borderColor: '#f59e0b', tension: 0.3 },
+            { label: currentLang === 'TR' ? 'Recall (Duyarlılık)' : 'Recall (Sensitivity)', data: tc.recall || [], borderColor: '#38bdf8', tension: 0.3 },
+            { label: currentLang === 'TR' ? 'Precision (Kesinlik)' : 'Precision', data: tc.precision || [], borderColor: '#f59e0b', tension: 0.3 },
             { label: 'F1-Score (Optimal: 0.6052)', data: tc.f1 || [], borderColor: '#10b981', borderWidth: 3, tension: 0.3 }
           ]
         },
         options: {
           plugins: { legend: { labels: { color: '#cbd5e1', font: { size: 11 } } } },
           scales: {
-            x: { ticks: { color: '#94a3b8', font: { size: 10 } }, title: { display: true, text: 'Karar Eşiği (Threshold)', color: '#94a3b8', font: { size: 10 } } },
+            x: { ticks: { color: '#94a3b8', font: { size: 10 } }, title: { display: true, text: currentLang === 'TR' ? 'Karar Eşiği (Threshold)' : 'Decision Threshold', color: '#94a3b8', font: { size: 10 } } },
             y: { min: 0, max: 1, ticks: { color: '#94a3b8' } }
           }
         }
@@ -1680,11 +1971,12 @@ HTML_PAGE = """<!DOCTYPE html>
     function renderMethodologyChart() {
       if (fiChart || !cachedImportances.length) return;
       const sorted = [...cachedImportances].reverse();
+      const featDict = FEAT_LABELS_MAP[currentLang];
       fiChart = new Chart(document.getElementById('fi-chart'), {
         type: 'bar',
         data: {
-          labels: sorted.map(x => FEAT_LABELS[x.feature] || x.feature),
-          datasets: [{ label: 'Split / Gain Önemi', data: sorted.map(x => x.importance), backgroundColor: '#10b981' }]
+          labels: sorted.map(x => featDict[x.feature] || x.feature),
+          datasets: [{ label: currentLang === 'TR' ? 'Split / Gain Önemi' : 'Split / Gain Importance', data: sorted.map(x => x.importance), backgroundColor: '#10b981' }]
         },
         options: {
           indexAxis: 'y',
@@ -1706,7 +1998,7 @@ HTML_PAGE = """<!DOCTYPE html>
       const sSel = document.getElementById('flt-state');
       (initData.states || []).forEach(s => sSel.add(new Option(s, s)));
 
-      runPrediction();
+      applyLanguage();
     }
 
     window.addEventListener('DOMContentLoaded', bootstrap);
